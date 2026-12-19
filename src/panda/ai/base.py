@@ -25,6 +25,7 @@ class InterpretationContext(BaseModel):
 
     user_text: str
     recent_turns: list[ContextTurn] = Field(default_factory=list)
+    conversation_active: bool = False
     preferences: dict[str, Any] = Field(default_factory=dict)
     available_apps: list[str] = Field(default_factory=list)
     available_sites: list[str] = Field(default_factory=list)

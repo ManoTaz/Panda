@@ -1,9 +1,9 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_dynamic_libs
 from PyInstaller.utils.hooks import collect_submodules
-from PyInstaller.utils.hooks import collect_all
+from PyInstaller.utils.hooks import collect_all, copy_metadata
 
-datas = []
+datas = copy_metadata('kokoro-onnx')
 binaries = []
 hiddenimports = ['win32com.client', 'win32api', 'win32gui', 'win32con', 'win32process', 'pywintypes']
 hiddenimports += collect_submodules('panda')

@@ -106,6 +106,16 @@ class StatusView(QWidget):
         self.send_button.clicked.connect(self._on_send_clicked)
         cmd_row.addWidget(self.send_button)
         input_layout.addLayout(cmd_row)
+        conversation_row = QHBoxLayout()
+        self.conversation_button = QPushButton("Iniciar conversa")
+        self.conversation_button.setToolTip("Iniciar ou encerrar a conversa (Ctrl+Shift+C)")
+        self.interrupt_button = QPushButton("Interromper fala")
+        self.interrupt_button.setEnabled(False)
+        self.conversation_label = QLabel()
+        conversation_row.addWidget(self.conversation_button)
+        conversation_row.addWidget(self.interrupt_button)
+        conversation_row.addWidget(self.conversation_label, 1)
+        input_layout.addLayout(conversation_row)
 
         root.addWidget(input_card)
 
@@ -241,6 +251,7 @@ class StatusView(QWidget):
 
     def set_state(self, state: AssistantState | str) -> None:
         key = state.value if isinstance(state, AssistantState) else str(state)
+        self.interrupt_button.setEnabled(key == AssistantState.RESPONDING.value)
         label, color = STATE_LABELS_PTBR.get(key, (key, "#6e7681"))
         self.state_badge.setText(label)
         self.state_badge.setStyleSheet(

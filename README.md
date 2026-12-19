@@ -49,6 +49,31 @@ python -m panda --voice
 python -m panda --gui
 ```
 
+### Avatar flutuante
+
+Arraste o Panda para reposicioná-lo. Um clique inicia a escuta, dois cliques abrem o painel e o botão direito mostra o menu. O rosto e o símbolo indicam se ele está pronto, ouvindo, transcrevendo, pensando, aguardando confirmação ou esclarecimento, executando uma ação ou falando.
+
+Os balões acompanham o avatar e respeitam a área útil do monitor. Passe o mouse sobre a resposta para pausar o fechamento automático. Role para ler mensagens longas, selecione trechos ou use o ícone de copiar para obter o texto completo. As confirmações mantêm os botões fora da área de rolagem.
+
+### Modo Conversa
+
+Na janela do Panda, use **Iniciar conversa** ou **Ctrl+Shift+C**. O menu do avatar também oferece essa opção. Com a escuta contínua habilitada, diga “Panda, ativa o modo conversa”. Pelo botão de voz, basta dizer “Ativar modo conversa”.
+
+O Panda ouve o próximo turno depois de responder. Você pode digitar enquanto ele escuta, usar **Interromper fala** durante a resposta e dizer “Pode descansar”, “Obrigado, Panda” ou “Encerrar conversa” para sair. A ativação por palavra volta ao estado anterior. O atalho de conversa funciona com a janela ativa.
+
+Em **Voz e IA**, escolha um modelo local do Ollama e ajuste as opções de **Conversa contínua**.
+
+- A conversa termina após 60 segundos de inatividade por padrão. O intervalo configurável vai de 10 a 600 segundos.
+- A opção **Não salvar a conversa no histórico local** vem ativada. O contexto da sessão fica em memória e é descartado ao sair. Essa opção não apaga capturas solicitadas, alterações feitas por ações, registros técnicos ou registros de outros aplicativos.
+- Autorize até 16 pastas locais para listar e localizar arquivos por nome e data. Sem pastas autorizadas essas consultas ficam indisponíveis. A busca percorre até quatro níveis de subpastas, com limites de tempo e quantidade. O Panda consulta metadados, sem abrir o conteúdo dos arquivos. O cofre, links e nomes que indicam credenciais são filtrados. Evite autorizar pastas que contenham informações confidenciais.
+- O Panda também localiza executáveis pelo cadastro de aplicativos e processos em execução. Perguntar a localização não inicia o programa.
+
+Experimente “Quanto de RAM está livre?”, “E a memória da placa de vídeo?”, “O que tem na pasta Downloads?” e “Qual arquivo foi modificado por último nessa pasta?”. As respostas podem usar um resumo do modelo local baseado no resultado das consultas.
+
+### Capturas de tela
+
+Diga “Tire um print da tela” e confirme. O Panda salva todos os monitores em uma imagem PNG na subpasta **Capturas** do cofre escolhido na primeira abertura. A imagem permanece no computador, inclusive em conversa temporária. Verifique se há informações sensíveis visíveis antes de confirmar.
+
 ### Playlists pessoais do Spotify
 
 Em **Preferências**, use **Conectar Spotify** e autorize a leitura das playlists privadas e colaborativas. Se conectou antes da atualização, repita a autorização. A reprodução pela API requer Premium e um dispositivo disponível.

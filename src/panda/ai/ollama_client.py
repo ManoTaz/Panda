@@ -20,7 +20,7 @@ from panda.ai.base import (
     InterpretationError,
     ToolCall,
 )
-from panda.ai.prompts import build_chat_messages
+from panda.ai.prompts import build_chat_messages, build_inspection_messages
 
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
 
@@ -113,7 +113,10 @@ class OllamaInterpreter(CommandInterpreter):
             if self._closed:
                 raise RuntimeError("Interpretador Ollama encerrado.")
             if self._client is None:
-                self._client = httpx.Client(timeout=self.timeout_s, transport=self._transport)
+                self._client = httpx.Client(
+                    timeout=self.timeout_s, transport=self._transport,
+                    trust_env=httpx.URL(self.base_url).host not in {"127.0.0.1", "::1", "localhost"},
+                )
             return self._client
 
     def close(self) -> None:
@@ -124,6 +127,49 @@ class OllamaInterpreter(CommandInterpreter):
             self._closed = True
             if self._owns_client and self._client is not None:
                 self._client.close()
+
+    def is_local(self) -> bool:
+        try:
+            url = httpx.URL(self.base_url)
+            return (url.scheme in {"http", "https"} and not url.userinfo
+                    and url.host in {"localhost", "127.0.0.1", "::1"}
+                    and "cloud" not in self.model.casefold())
+        except (httpx.InvalidURL, ValueError):
+            return False
+
+    def summarize_inspection(self, ctx: InterpretationContext, results: list[dict]) -> str | None:
+        """Return display-only text. On failure the caller keeps the original report."""
+        if not results or not self.is_local():
+            return None
+        try:
+            url = httpx.URL(f"{self.base_url}/api/chat")
+            payload = {
+                "model": self.model,
+                "messages": build_inspection_messages(ctx, results),
+                "stream": False,
+                "think": False,
+                "options": {"temperature": 0, "num_predict": 256},
+            }
+            response = self._get_client().post(
+                url, json=payload, timeout=self.timeout_s, follow_redirects=False,
+            )
+            response.raise_for_status()
+            data = response.json()
+            if not isinstance(data, dict) or data.get("error") or data.get("done_reason") == "length":
+                return None
+            message = data.get("message")
+            if not isinstance(message, dict) or message.get("tool_calls"):
+                return None
+            content = message.get("content")
+            if not isinstance(content, str):
+                return None
+            text = content.strip()
+            if (not text or len(text) > 1000 or text.startswith(("[", "<", "```"))
+                    or _extract_json_candidate(text)[1]):
+                return None
+            return text
+        except (httpx.HTTPError, httpx.InvalidURL, RuntimeError, ValueError, TypeError):
+            return None
 
     def interpret(
         self,

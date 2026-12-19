@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import threading
+from functools import wraps
 import time
 from collections import deque
 from enum import Enum
@@ -21,6 +23,7 @@ from panda.ai.base import (
 from panda.ai.ollama_client import OllamaInterpreter
 from panda.audio.base import AudioCaptureBackend, AudioCaptureError
 from panda.audio.capture import create_audio_capture
+from panda.audio.wake_word import normalize_phrase
 from panda.config import PandaConfig, load_effective_config
 from panda.core.context import ContextWindow
 from panda.registry.registry import FunctionRegistry
@@ -102,6 +105,27 @@ _PendingExecMeta = tuple[
 ]
 
 
+def _session_turn(method):
+    """Bind in-flight work to one session, even if the GUI stops it mid-turn."""
+    @wraps(method)
+    def run(self, *args, **kwargs):
+        if getattr(self._turn, "inside", False):
+            return method(self, *args, **kwargs)
+        self._turn.inside = True
+        self._turn.session = self._session
+        self._turn.private = self._session is not None and self._private_session
+        try:
+            result = method(self, *args, **kwargs)
+            if self.conversation_active and result.status != "silence":
+                self._last_activity = time.monotonic()
+            return result
+        finally:
+            self._turn.inside = False
+            self._turn.private = False
+            self._turn.session = None
+    return run
+
+
 class PandaOrchestrator:
     """Coordinates audio capture, STT, AI interpretation, security gate, execution, history, and TTS."""
 
@@ -139,6 +163,8 @@ class PandaOrchestrator:
         self._action_deps = action_deps
 
         self.config = load_effective_config(self._base_config, self.settings_repo)
+        if self._action_deps is not None:
+            self._action_deps.config = self.config
         self.confirmation_gate.ttl_seconds = self.config.confirmation_ttl_seconds
 
         self._custom_interpreter = interpreter is not None
@@ -165,11 +191,69 @@ class PandaOrchestrator:
             max_turns=self.config.context_window_turns
         )
 
+        self._session: threading.Event | None = None
+        self._capture_cancel = threading.Event()
+        self._turn = threading.local()
+        self._private_session = False
+        self._last_activity = 0.0
         self._state_listener = state_listener
         self._state: AssistantState = AssistantState.IDLE
         self.silent_mode: bool = bool(silent_mode)
         self._pending_clarification: PendingClarification | None = None
         self._pending_exec_meta: dict[str, _PendingExecMeta] = {}
+
+    @property
+    def conversation_active(self) -> bool:
+        return self._session is not None
+
+    def start_conversation(self) -> None:
+        if self.conversation_active:
+            return
+        self.cancel_pending()
+        self.context_window.clear()
+        self._private_session = self.config.conversation_temporary
+        self._last_activity = time.monotonic()
+        self._session = threading.Event()
+
+    def stop_conversation(self) -> None:
+        if self._session is None:
+            return
+        self._session.set()
+        self._capture_cancel.set()
+        self._session = None
+        self.interrupt_speech()
+        self.cancel_pending()
+        self.context_window.clear()
+
+    def expire_conversation(self) -> bool:
+        if self.conversation_active and time.monotonic() - self._last_activity >= self.config.conversation_timeout_s:
+            self.stop_conversation()
+            return True
+        return False
+
+    def interrupt_speech(self) -> None:
+        interrupt = getattr(self.tts_engine, "interrupt", None)
+        if interrupt:
+            interrupt()
+
+    def interrupt_listening(self) -> bool:
+        if self.conversation_active and self.state == AssistantState.LISTENING:
+            self._capture_cancel.set()
+            return True
+        return False
+
+    def _cancelled(self) -> bool:
+        session = getattr(self._turn, "session", None)
+        return session is not None and session.is_set()
+
+    def _stopped(self) -> PipelineResult:
+        self._set_state(AssistantState.IDLE)
+        return PipelineResult(state=self.state, status="cancelled", message="Conversa encerrada.")
+
+    def _record(self, entry: CommandHistoryEntry) -> int | None:
+        if getattr(self._turn, "private", False) or self._cancelled():
+            return None
+        return self.history_repo.record(entry)
 
     @property
     def action_deps(self) -> ActionDependencies | None:
@@ -214,10 +298,15 @@ class PandaOrchestrator:
         self.config = new_config
         if self._action_deps is not None:
             self._action_deps.config = new_config
+        if old_config.conversation_roots != new_config.conversation_roots:
+            self.context_window.clear()
         self.confirmation_gate.ttl_seconds = new_config.confirmation_ttl_seconds
         self.context_window.resize(new_config.context_window_turns)
 
         if isinstance(self.interpreter, OllamaInterpreter):
+            if (self.interpreter.base_url != new_config.ollama_base_url.rstrip("/")
+                    or self.interpreter.model != new_config.ollama_model):
+                self.context_window.clear()
             self.interpreter.base_url = new_config.ollama_base_url.rstrip("/")
             self.interpreter.model = new_config.ollama_model
             self.interpreter.timeout_s = new_config.ollama_timeout_s
@@ -256,7 +345,7 @@ class PandaOrchestrator:
         return new_config
 
     def _speak_safely(self, text: str, *, speak: bool) -> None:
-        if not speak or self.silent_mode or not text.strip():
+        if self._cancelled() or not speak or self.silent_mode or not text.strip():
             return
         try:
             self.tts_engine.speak(text)
@@ -294,6 +383,7 @@ class PandaOrchestrator:
                 available_routines.append(routine.name)
 
         return InterpretationContext(
+            conversation_active=self.conversation_active,
             user_text=user_text,
             recent_turns=self.context_window.get_recent_turns(),
             preferences=preferences,
@@ -304,6 +394,7 @@ class PandaOrchestrator:
             clarification_history=list(clarification_history or []),
         )
 
+    @_session_turn
     def process_voice_once(self, speak: bool = True) -> PipelineResult:
         """Capture one spoken utterance, transcribe it, and run the text pipeline."""
         started_at = time.monotonic()
@@ -313,7 +404,7 @@ class PandaOrchestrator:
                 self.audio_capture = create_audio_capture(self.config)
             except AudioCaptureError as exc:
                 msg = f"Captura de áudio indisponível: {exc}"
-                history_id = self.history_repo.record(
+                history_id = self._record(
                     CommandHistoryEntry(
                         source="voice",
                         raw_input="",
@@ -332,17 +423,28 @@ class PandaOrchestrator:
                     history_id=history_id,
                 )
 
+        if self.expire_conversation() or self._cancelled():
+            return self._stopped()
+        self._capture_cancel.clear()
         self._set_state(AssistantState.LISTENING)
         if not self._custom_stt and isinstance(self.stt_engine, FasterWhisperSTT):
             self.stt_engine.warm_up_local()
         try:
+            limit = self.config.audio_max_seconds
+            if self.conversation_active:
+                left = self.config.conversation_timeout_s - (time.monotonic() - self._last_activity)
+                limit = max(0.1, min(limit, left))
+            if self._cancelled():
+                return self._stopped()
+            if hasattr(self.audio_capture, "cancel_event"):
+                self.audio_capture.cancel_event = self._capture_cancel if self._turn.session else None
             audio = self.audio_capture.capture_utterance(
-                max_seconds=self.config.audio_max_seconds,
+                max_seconds=limit,
                 silence_timeout_s=self.config.audio_silence_timeout_s,
             )
         except Exception as exc:
             msg = f"Falha ao capturar áudio do microfone: {exc}"
-            history_id = self.history_repo.record(
+            history_id = self._record(
                 CommandHistoryEntry(
                     source="voice",
                     raw_input="",
@@ -363,12 +465,17 @@ class PandaOrchestrator:
                 history_id=history_id,
             )
 
+        if self._cancelled():
+            return self._stopped()
+        if self._capture_cancel.is_set():
+            self._set_state(AssistantState.IDLE)
+            return PipelineResult(state=self.state, status="silence", message="")
         self._set_state(AssistantState.TRANSCRIBING)
         try:
             transcription = self.stt_engine.transcribe(audio)
         except STTUnavailableError as exc:
             msg = f"Reconhecimento de fala indisponível: {exc}"
-            history_id = self.history_repo.record(
+            history_id = self._record(
                 CommandHistoryEntry(
                     source="voice",
                     raw_input="",
@@ -390,7 +497,7 @@ class PandaOrchestrator:
             )
         except Exception as exc:
             msg = f"Erro ao transcrever áudio: {exc}"
-            history_id = self.history_repo.record(
+            history_id = self._record(
                 CommandHistoryEntry(
                     source="voice",
                     raw_input="",
@@ -411,10 +518,20 @@ class PandaOrchestrator:
                 history_id=history_id,
             )
 
+        if self._cancelled():
+            return self._stopped()
         transcript = transcription.text.strip()
+        if not transcript and self.conversation_active:
+            if self.expire_conversation():
+                return self._stopped()
+            state = (AssistantState.AWAITING_CONFIRMATION if self.confirmation_gate.get_active()
+                     else AssistantState.AWAITING_CLARIFICATION if self._pending_clarification
+                     else AssistantState.IDLE)
+            self._set_state(state)
+            return PipelineResult(state=state, status="silence", message="")
         if not transcript:
             msg = "Não consegui entender ou ouvir nenhum comando. Pode repetir?"
-            history_id = self.history_repo.record(
+            history_id = self._record(
                 CommandHistoryEntry(
                     source="voice",
                     raw_input="",
@@ -443,6 +560,7 @@ class PandaOrchestrator:
             started_at=started_at,
         )
 
+    @_session_turn
     def process_text(
         self,
         text: str,
@@ -478,6 +596,26 @@ class PandaOrchestrator:
                 message=msg,
                 error_message=msg,
             )
+
+        mode = normalize_phrase(cleaned)
+        for prefix in ("ei panda ", "ok panda ", "panda "):
+            if mode.startswith(prefix):
+                mode = mode.removeprefix(prefix)
+                break
+        if mode in {"modo conversa", "iniciar conversa", "ativar modo conversa", "ativa o modo conversa",
+                    "ativar o modo conversa", "ative o modo conversa", "vamos conversar", "ativa modo conversa"}:
+            self.start_conversation()
+            msg = "Modo conversa ativo. Pode falar."
+            self._set_state(AssistantState.RESPONDING)
+            self._speak_safely(msg, speak=speak)
+            self._set_state(AssistantState.IDLE)
+            return PipelineResult(state=self.state, status="reply", message=msg, transcript=transcript)
+        if self.conversation_active and mode in {
+            "encerrar conversa", "encerre a conversa", "encerrar a conversa", "encerrar modo conversa",
+            "sair do modo conversa", "desativar modo conversa", "pode descansar", "obrigado panda", "obrigada panda",
+        }:
+            self.stop_conversation()
+            return self._stopped()
 
         # 1. Handle expired confirmation if any
         expired = self.confirmation_gate.pop_expired()
@@ -555,6 +693,14 @@ class PandaOrchestrator:
             clarification_history=clarification_notes,
         )
         tools = self.registry.export_ollama_tools()
+        if isinstance(self.interpreter, OllamaInterpreter) and not self.interpreter.is_local():
+            if self.conversation_active:
+                self.stop_conversation()
+                return PipelineResult(state=self.state, status="cancelled",
+                                      message="Escolha um modelo local no Ollama para conversar.")
+            tools = [t for t in tools if self.registry.get(t["function"]["name"]).category != "inspection"]
+        if self.conversation_active:
+            tools = [t for t in tools if t["function"]["name"] != "get_system_info"]
 
         try:
             interpretation = self.interpreter.interpret(ctx, tools)
@@ -564,9 +710,12 @@ class PandaOrchestrator:
                 message=f"Erro inesperado na interpretação do comando: {exc}",
             )
 
+        if self._cancelled():
+            return self._stopped()
+
         # 5. Branch on interpretation outcome
         if isinstance(interpretation, InterpretationError):
-            history_id = self.history_repo.record(
+            history_id = self._record(
                 CommandHistoryEntry(
                     source=effective_source,
                     raw_input=raw_input_for_history,
@@ -594,7 +743,7 @@ class PandaOrchestrator:
                 user_text=raw_input_for_history,
                 assistant_message=interpretation.message,
             )
-            history_id = self.history_repo.record(
+            history_id = self._record(
                 CommandHistoryEntry(
                     source=effective_source,
                     raw_input=raw_input_for_history,
@@ -616,7 +765,7 @@ class PandaOrchestrator:
             )
 
         if isinstance(interpretation, ClarificationRequired):
-            history_id = self.history_repo.record(
+            history_id = self._record(
                 CommandHistoryEntry(
                     source=effective_source,
                     raw_input=raw_input_for_history,
@@ -650,7 +799,7 @@ class PandaOrchestrator:
         if isinstance(interpretation, ExecuteActions):
             if not interpretation.calls:
                 msg = interpretation.assistant_message or "Nenhuma ação selecionada."
-                history_id = self.history_repo.record(
+                history_id = self._record(
                     CommandHistoryEntry(
                         source=effective_source,
                         raw_input=raw_input_for_history,
@@ -675,7 +824,7 @@ class PandaOrchestrator:
                 validated_queue = self._validate_calls(interpretation.calls)
             except (ActionNotFoundError, ActionValidationError) as exc:
                 msg = f"Não foi possível validar o comando: {exc}"
-                history_id = self.history_repo.record(
+                history_id = self._record(
                     CommandHistoryEntry(
                         source=effective_source,
                         raw_input=raw_input_for_history,
@@ -719,6 +868,7 @@ class PandaOrchestrator:
             error_message=msg,
         )
 
+    @_session_turn
     def confirm_pending(
         self,
         token: str,
@@ -807,7 +957,7 @@ class PandaOrchestrator:
                     duration_ms=int((time.monotonic() - started_at) * 1000),
                 )
             else:
-                pending.history_id = self.history_repo.record(
+                pending.history_id = self._record(
                     CommandHistoryEntry(
                         source=pending.source,
                         raw_input=pending.raw_input,
@@ -912,11 +1062,16 @@ class PandaOrchestrator:
         queue: deque[tuple[ActionSpec, BaseModel, ToolCall]] = deque()
         for call in calls:
             spec, validated_args = self.registry.validate_call(call.name, call.arguments)
+            if (spec.category == "inspection" and isinstance(self.interpreter, OllamaInterpreter)
+                    and not self.interpreter.is_local()):
+                raise ActionValidationError("As consultas ao computador exigem um modelo local.")
             queue.append((spec, validated_args, call))
         return queue
 
     @staticmethod
     def _format_confirmation_prompt(spec: ActionSpec, validated_args: BaseModel) -> str:
+        if spec.name == "take_screenshot":
+            return "Capturar todos os monitores e salvar um PNG na pasta Capturas do cofre?"
         args_dict = validated_args.model_dump()
         summary_items = [
             f"{k}={v!r}"
@@ -954,7 +1109,10 @@ class PandaOrchestrator:
         errors = list(partial_errors or [])
         accumulated_entities = dict(prior_entities or {})
 
+        inspections = []
         while queue:
+            if self._cancelled():
+                return self._stopped()
             spec, validated_args, tool_call = queue[0]
 
             needs_confirm = (
@@ -973,7 +1131,7 @@ class PandaOrchestrator:
                 ]
 
                 if history_id is None:
-                    history_id = self.history_repo.record(
+                    history_id = self._record(
                         CommandHistoryEntry(
                             source=source,
                             raw_input=raw_input,
@@ -1159,6 +1317,10 @@ class PandaOrchestrator:
                     actions_executed=exec_actions,
                 )
 
+            if self._cancelled():
+                return self._stopped()
+            if spec.category == "inspection":
+                inspections.append({"name": spec.name, "data": action_result.data, "message": action_result.message})
             # Action succeeded
             exec_actions.append(spec.name)
             records.append(
@@ -1245,6 +1407,16 @@ class PandaOrchestrator:
                 actions_executed=exec_actions,
             )
 
+        if self.conversation_active and inspections and len(inspections) == len(exec_actions):
+            summarize = getattr(self.interpreter, "summarize_inspection", None)
+            if summarize:
+                try:
+                    ctx = self._build_interpretation_context(raw_input)
+                    final_message = summarize(ctx, inspections) or final_message
+                except Exception:
+                    logger.warning("Resumo indisponível. Usando a resposta da consulta.")
+                if self._cancelled():
+                    return self._stopped()
         if not final_message:
             final_message = "Comando executado com sucesso."
 
@@ -1293,7 +1465,7 @@ class PandaOrchestrator:
         assistant_response: str,
         error_message: str | None,
         started_at: float,
-    ) -> int:
+    ) -> int | None:
         duration_ms = int((time.monotonic() - started_at) * 1000)
         if history_id is not None:
             self.history_repo.update_status(
@@ -1307,7 +1479,7 @@ class PandaOrchestrator:
             )
             return history_id
 
-        return self.history_repo.record(
+        return self._record(
             CommandHistoryEntry(
                 source=source,
                 raw_input=raw_input,

@@ -3,6 +3,11 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
 
+python -c "from kokoro_onnx import Kokoro; import espeakng_loader, phonemizer"
+if ($LASTEXITCODE -ne 0) {
+    throw 'Kokoro indisponível no ambiente de build. Instale o extra voice antes de compilar.'
+}
+
 Get-Process -Name Panda -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 400
 
@@ -16,6 +21,7 @@ python -m PyInstaller `
     --collect-submodules panda `
     --collect-all faster_whisper `
     --collect-all kokoro_onnx `
+    --copy-metadata kokoro-onnx `
     --collect-all espeakng_loader `
     --collect-all phonemizer `
     --collect-all sounddevice `
@@ -31,4 +37,5 @@ python -m PyInstaller `
     --hidden-import pywintypes `
     src/panda/gui_launcher.py
 
+if ($LASTEXITCODE -ne 0) { throw 'Falha ao compilar o Panda.' }
 Write-Host "Build concluído: $Root\dist\Panda\Panda.exe"

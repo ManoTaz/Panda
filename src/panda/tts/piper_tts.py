@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+
 import importlib.util
 import shutil
 import subprocess
@@ -25,12 +27,18 @@ def _measure_wav_duration_ms(wav_path: Path) -> int:
         return 0
 
 
-def _play_wav_file(wav_path: Path) -> None:
+def _play_wav_file(wav_path: Path, interrupt: threading.Event | None = None) -> None:
     """Play a WAV file synchronously via winsound or pygame.mixer."""
     try:
         import winsound
 
-        winsound.PlaySound(str(wav_path), winsound.SND_FILENAME)
+        if interrupt is None:
+            winsound.PlaySound(str(wav_path), winsound.SND_FILENAME)
+        else:
+            duration = _measure_wav_duration_ms(wav_path) / 1000
+            winsound.PlaySound(str(wav_path), winsound.SND_FILENAME | winsound.SND_ASYNC)
+            if interrupt.wait(duration + 0.1):
+                winsound.PlaySound(None, 0)
         return
     except Exception:
         pass
@@ -43,6 +51,9 @@ def _play_wav_file(wav_path: Path) -> None:
         sound = pygame.mixer.Sound(str(wav_path))
         channel = sound.play()
         while channel is not None and channel.get_busy():
+            if interrupt is not None and interrupt.is_set():
+                channel.stop()
+                break
             time.sleep(0.05)
         return
     except Exception as exc:
@@ -60,6 +71,7 @@ class PiperTTSEngine(TextToSpeechEngine):
         timeout_s: float = 30.0,
         data_dir: Path | None = None,
     ) -> None:
+        self._interrupt = threading.Event()
         self.executable = Path(executable) if executable is not None else None
         self.voice_model = Path(voice_model) if voice_model is not None else None
         self._player = player or _play_wav_file
@@ -117,7 +129,11 @@ class PiperTTSEngine(TextToSpeechEngine):
             return True
         return importlib.util.find_spec("piper") is not None
 
+    def interrupt(self) -> None:
+        self._interrupt.set()
+
     def speak(self, text: str) -> TTSResult:
+        self._interrupt.clear()
         clean_text = text.strip()
         if not clean_text:
             return TTSResult(spoken=False, backend="piper", text=text, duration_ms=0)
@@ -146,7 +162,11 @@ class PiperTTSEngine(TextToSpeechEngine):
                 raise TTSUnavailableError("Piper não gerou arquivo WAV de saída.")
 
             duration_ms = _measure_wav_duration_ms(wav_path)
-            self._player(wav_path)
+            if not self._interrupt.is_set():
+                if self._player is _play_wav_file:
+                    _play_wav_file(wav_path, self._interrupt)
+                else:
+                    self._player(wav_path)
             return TTSResult(
                 spoken=True,
                 backend="piper",

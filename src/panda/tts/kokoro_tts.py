@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+
 import importlib.util
 import tempfile
 import wave
@@ -135,6 +137,7 @@ class KokoroTTSEngine(TextToSpeechEngine):
             voices_path,
             data_dir=data_dir,
         )
+        self._interrupt = threading.Event()
         self.model_path = resolved_model
         self.data_dir = data_dir
         self.voices_path = resolved_voices
@@ -181,7 +184,11 @@ class KokoroTTSEngine(TextToSpeechEngine):
         self._instance = Kokoro(str(self.model_path), str(self.voices_path))
         return self._instance
 
+    def interrupt(self) -> None:
+        self._interrupt.set()
+
     def speak(self, text: str) -> TTSResult:
+        self._interrupt.clear()
         clean_text = text.strip()
         if not clean_text:
             return TTSResult(spoken=False, backend="kokoro", text=text, duration_ms=0)
@@ -204,7 +211,11 @@ class KokoroTTSEngine(TextToSpeechEngine):
 
             _write_pcm16_wav(samples, int(sample_rate), wav_path)
             duration_ms = _measure_wav_duration_ms(wav_path)
-            self._player(wav_path)
+            if not self._interrupt.is_set():
+                if self._player is _play_wav_file:
+                    _play_wav_file(wav_path, self._interrupt)
+                else:
+                    self._player(wav_path)
             return TTSResult(
                 spoken=True,
                 backend="kokoro",

@@ -2,31 +2,16 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPen
-from PySide6.QtWidgets import (
-    QApplication,
-    QFrame,
-    QHBoxLayout,
-    QLabel,
-    QMenu,
-    QPushButton,
-    QVBoxLayout,
-    QWidget,
-)
+import time
+import weakref
+
+from PySide6.QtCore import QPoint, Qt, QTimer, Signal
+from PySide6.QtGui import QMouseEvent, QPainter
+from PySide6.QtWidgets import QApplication, QMenu, QWidget
 
 from panda.core.orchestrator import AssistantState, PipelineResult
-
-_STATE_RING_COLORS: dict[AssistantState, str] = {
-    AssistantState.IDLE: "#10b981",
-    AssistantState.LISTENING: "#22c55e",
-    AssistantState.TRANSCRIBING: "#38bdf8",
-    AssistantState.INTERPRETING: "#f59e0b",
-    AssistantState.EXECUTING: "#a855f7",
-    AssistantState.AWAITING_CONFIRMATION: "#f59e0b",
-    AssistantState.AWAITING_CLARIFICATION: "#f59e0b",
-    AssistantState.RESPONDING: "#38bdf8",
-}
+from panda.gui.avatar_art import draw_avatar
+from panda.gui.speech_bubble import SpeechBubblePopup, work_area
 
 _STATE_TOOLTIPS: dict[AssistantState, str] = {
     AssistantState.IDLE: "Panda — Clique para falar",
@@ -40,187 +25,12 @@ _STATE_TOOLTIPS: dict[AssistantState, str] = {
 }
 
 
-class SpeechBubblePopup(QWidget):
-    """Balão de diálogo flutuante exibido próximo ao avatar do Panda."""
-
-    confirmation_responded = Signal(str, bool)
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(
-            parent,
-            Qt.WindowType.Tool
-            | Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowStaysOnTopHint,
-        )
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-
-        self._pending_token: str | None = None
-        self._auto_hide_timer = QTimer(self)
-        self._auto_hide_timer.setSingleShot(True)
-        self._auto_hide_timer.timeout.connect(self.hide)
-
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(6, 6, 6, 6)
-
-        self.card = QFrame()
-        self.card.setObjectName("PandaBubbleCard")
-        self.card.setStyleSheet(
-            """
-            #PandaBubbleCard {
-                background-color: #161b26;
-                border: 1.5px solid #10b981;
-                border-radius: 14px;
-            }
-            QLabel {
-                color: #f1f5f9;
-                font-size: 13px;
-                background: transparent;
-            }
-            QPushButton#BubbleClose {
-                background: transparent;
-                color: #94a3b8;
-                border: none;
-                font-size: 14px;
-                font-weight: 700;
-                padding: 0 4px;
-            }
-            QPushButton#BubbleClose:hover {
-                color: #f8fafc;
-            }
-            QPushButton#BubbleConfirm {
-                background-color: #10b981;
-                color: #052e16;
-                border: none;
-                border-radius: 8px;
-                padding: 5px 12px;
-                font-weight: 700;
-                font-size: 12px;
-            }
-            QPushButton#BubbleConfirm:hover {
-                background-color: #34d399;
-            }
-            QPushButton#BubbleCancel {
-                background-color: #334155;
-                color: #f1f5f9;
-                border: none;
-                border-radius: 8px;
-                padding: 5px 12px;
-                font-weight: 600;
-                font-size: 12px;
-            }
-            QPushButton#BubbleCancel:hover {
-                background-color: #475569;
-            }
-            """
-        )
-
-        card_layout = QVBoxLayout(self.card)
-        card_layout.setContentsMargins(14, 10, 12, 12)
-        card_layout.setSpacing(8)
-
-        top_row = QHBoxLayout()
-        top_row.setSpacing(6)
-        self.title_label = QLabel("Panda")
-        self.title_label.setStyleSheet("color: #34d399; font-weight: 700; font-size: 12px;")
-        top_row.addWidget(self.title_label)
-        top_row.addStretch(1)
-
-        self.close_button = QPushButton("×")
-        self.close_button.setObjectName("BubbleClose")
-        self.close_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.close_button.clicked.connect(self.hide)
-        top_row.addWidget(self.close_button)
-        card_layout.addLayout(top_row)
-
-        self.message_label = QLabel("")
-        self.message_label.setWordWrap(True)
-        self.message_label.setMaximumWidth(310)
-        card_layout.addWidget(self.message_label)
-
-        self.actions_row = QHBoxLayout()
-        self.actions_row.setSpacing(8)
-        self.confirm_button = QPushButton("Confirmar")
-        self.confirm_button.setObjectName("BubbleConfirm")
-        self.confirm_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.confirm_button.clicked.connect(lambda: self._respond(True))
-
-        self.cancel_button = QPushButton("Cancelar")
-        self.cancel_button.setObjectName("BubbleCancel")
-        self.cancel_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.cancel_button.clicked.connect(lambda: self._respond(False))
-
-        self.actions_row.addWidget(self.confirm_button)
-        self.actions_row.addWidget(self.cancel_button)
-        self.actions_row.addStretch(1)
-        card_layout.addLayout(self.actions_row)
-
-        self.confirm_button.hide()
-        self.cancel_button.hide()
-
-        outer.addWidget(self.card)
-
-    def _respond(self, approved: bool) -> None:
-        token = self._pending_token
-        self._pending_token = None
-        self.confirm_button.hide()
-        self.cancel_button.hide()
-        self.hide()
-        if token:
-            self.confirmation_responded.emit(token, approved)
-
-    def show_message(
-        self,
-        text: str,
-        *,
-        anchor_widget: QWidget,
-        title: str = "Panda",
-        confirmation_token: str | None = None,
-        timeout_ms: int = 7000,
-    ) -> None:
-        """Exibe o balão ancorado acima/à esquerda do avatar."""
-        self._auto_hide_timer.stop()
-        self._pending_token = confirmation_token
-        self.title_label.setText(title)
-        self.message_label.setText(text)
-
-        is_confirm = bool(confirmation_token)
-        self.confirm_button.setVisible(is_confirm)
-        self.cancel_button.setVisible(is_confirm)
-
-        self.adjustSize()
-        self._position_near(anchor_widget)
-        self.show()
-        self.raise_()
-
-        if not is_confirm and timeout_ms > 0:
-            self._auto_hide_timer.start(timeout_ms)
-
-    def _position_near(self, anchor: QWidget) -> None:
-        screen = anchor.screen() or QApplication.primaryScreen()
-        if screen is None:
-            return
-        avail = screen.availableGeometry()
-        anchor_geo = anchor.frameGeometry()
-        bubble_size = self.sizeHint()
-
-        x = anchor_geo.right() - bubble_size.width()
-        y = anchor_geo.top() - bubble_size.height() - 6
-
-        if x < avail.left() + 8:
-            x = avail.left() + 8
-        if x + bubble_size.width() > avail.right() - 8:
-            x = avail.right() - bubble_size.width() - 8
-        if y < avail.top() + 8:
-            y = anchor_geo.bottom() + 6
-
-        self.move(x, y)
-
-
 class FloatingAvatarWidget(QWidget):
     """Avatar flutuante do Panda no canto da tela com suporte a arraste, menu e balões."""
 
     listen_requested = Signal()
+    conversation_requested = Signal()
+    interrupt_requested = Signal()
     open_panel_requested = Signal()
     silent_toggled = Signal(bool)
     wake_word_toggled = Signal(bool)
@@ -235,7 +45,13 @@ class FloatingAvatarWidget(QWidget):
             | Qt.WindowType.WindowStaysOnTopHint,
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setFixedSize(76, 76)
+        self.setFixedSize(88, 88)
+        self._start = time.monotonic()
+        self._clock = QTimer(self)
+        self._clock.timeout.connect(self.update)
+        self._audio_source = None
+        self._screen = None
+        self._screen_connected = False
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
         self._state: AssistantState = AssistantState.IDLE
@@ -251,6 +67,11 @@ class FloatingAvatarWidget(QWidget):
 
         self._menu = QMenu(self)
         self._action_listen = self._menu.addAction("Ouvir Comando")
+        self._conversation_active = False
+        self._action_conversation = self._menu.addAction("Iniciar conversa")
+        self._action_conversation.triggered.connect(self.conversation_requested.emit)
+        self._action_interrupt = self._menu.addAction("Interromper fala")
+        self._action_interrupt.triggered.connect(self.interrupt_requested.emit)
         self._action_wake_word = self._menu.addAction('Escuta Contínua ("Panda")')
         self._action_wake_word.setCheckable(True)
         self._action_open = self._menu.addAction("Abrir Painel Completo")
@@ -292,15 +113,27 @@ class FloatingAvatarWidget(QWidget):
         if not self._bubbles_enabled:
             self.bubble.hide()
 
-    def set_state(self, state: AssistantState) -> None:
-        self._state = state
-        self.setToolTip(_STATE_TOOLTIPS.get(state, "Panda"))
+    def set_conversation_active(self, active: bool) -> None:
+        self._conversation_active = active
+        self._action_conversation.setText("Encerrar conversa" if active else "Iniciar conversa")
+        self._action_listen.setEnabled(not active)
+        self._update_tooltip()
         self.update()
-        if self._bubbles_enabled and self.isVisible():
-            if state == AssistantState.LISTENING:
-                self.show_bubble("Estou ouvindo...", title="Panda", timeout_ms=4000)
-            elif state == AssistantState.INTERPRETING:
-                self.show_bubble("Pensando...", title="Panda", timeout_ms=4000)
+
+    def _update_tooltip(self) -> None:
+        prefix = "Conversa ativa · " if self._conversation_active else ""
+        self.setToolTip(prefix + _STATE_TOOLTIPS.get(self._state, "Panda"))
+
+    def set_state(self, state: AssistantState) -> None:
+        state = AssistantState(state)
+        self._state = state
+        if self.isVisible():
+            self._clock.start(100 if state == AssistantState.IDLE else 40)
+        self._action_interrupt.setEnabled(state == AssistantState.RESPONDING)
+        self._update_tooltip()
+        self.update()
+        if state in (AssistantState.INTERPRETING, AssistantState.EXECUTING):
+            self.bubble.hide()
 
     def show_bubble(
         self,
@@ -329,6 +162,10 @@ class FloatingAvatarWidget(QWidget):
             else None
         )
         title = "Confirmação" if token else "Panda"
+        if token and "Capturar todos" in result.message:
+            title = "Confirmar captura"
+        elif result.state == AssistantState.AWAITING_CLARIFICATION:
+            title = "Uma dúvida"
         if result.status == "error":
             title = "Panda — Aviso"
         self.show_bubble(
@@ -349,9 +186,48 @@ class FloatingAvatarWidget(QWidget):
         self._positioned = True
 
     def showEvent(self, event: object) -> None:
+        if not self._screen_connected and self.windowHandle():
+            self.windowHandle().screenChanged.connect(self._watch_screen)
+            self._screen_connected = True
+        self._watch_screen(self.screen())
+        self._clock.start(100 if self._state == AssistantState.IDLE else 40)
         if not self._positioned:
             self.position_bottom_right()
         super().showEvent(event)  # type: ignore[arg-type]
+
+    def _watch_screen(self, screen):
+        if self._screen is screen:
+            return
+        if self._screen is not None:
+            try:
+                self._screen.availableGeometryChanged.disconnect(self._fit)
+                self._screen.logicalDotsPerInchChanged.disconnect(self._fit)
+            except RuntimeError:
+                pass
+        self._screen = screen
+        if screen:
+            screen.availableGeometryChanged.connect(self._fit)
+            screen.logicalDotsPerInchChanged.connect(self._fit)
+            QTimer.singleShot(0, self, self._fit)
+
+    def _fit(self):
+        if not self.isVisible():
+            return
+        area = work_area(self)
+        self.move(max(area.left(), min(self.x(), area.right()-self.width()+1)),
+                  max(area.top(), min(self.y(), area.bottom()-self.height()+1)))
+        if self.bubble.isVisible():
+            self.bubble._position_near(self)
+
+    def hideEvent(self, event):
+        self._clock.stop()
+        self.bubble.hide()
+        super().hideEvent(event)
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        if self.bubble.isVisible():
+            self.bubble._position_near(self)
 
     def hide_with_bubble(self) -> None:
         self.bubble.hide()
@@ -383,9 +259,11 @@ class FloatingAvatarWidget(QWidget):
             delta = event.globalPosition().toPoint() - self._drag_start_global
             if delta.manhattanLength() > 5:
                 self._dragged = True
-                self.move(self._drag_origin_pos + delta)
-                if self.bubble.isVisible():
-                    self.bubble._position_near(self)
+                pos = self._drag_origin_pos + delta
+                screen = QApplication.screenAt(event.globalPosition().toPoint()) or self.screen()
+                area = screen.availableGeometry().adjusted(10, 10, -10, -10)
+                self.move(max(area.left(), min(pos.x(), area.right()-self.width()+1)),
+                          max(area.top(), min(pos.y(), area.bottom()-self.height()+1)))
             event.accept()
             return
         super().mouseMoveEvent(event)
@@ -409,45 +287,16 @@ class FloatingAvatarWidget(QWidget):
             return
         super().mouseDoubleClickEvent(event)
 
+    def set_audio_source(self, orchestrator):
+        self._audio_source = weakref.ref(orchestrator)
+
     def paintEvent(self, event: object) -> None:
-        del event
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-
-        rect = QRectF(4, 4, self.width() - 8, self.height() - 8)
-        ring_color = QColor(_STATE_RING_COLORS.get(self._state, "#10b981"))
-
-        # Fundo escuro circular com anel de status
-        painter.setBrush(QColor("#0f172a"))
-        painter.setPen(QPen(ring_color, 3.0))
-        painter.drawEllipse(rect)
-
-        cx = rect.center().x()
-        cy = rect.center().y()
-
-        # Orelhas do Panda
-        painter.setBrush(QColor("#1e293b"))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawEllipse(QRectF(cx - 21, cy - 22, 13, 13))
-        painter.drawEllipse(QRectF(cx + 8, cy - 22, 13, 13))
-
-        # Cabeça branca
-        painter.setBrush(QColor("#f8fafc"))
-        painter.drawEllipse(QRectF(cx - 19, cy - 17, 38, 34))
-
-        # Manchas dos olhos
-        painter.setBrush(QColor("#0f172a"))
-        painter.drawEllipse(QRectF(cx - 12, cy - 7, 9, 10))
-        painter.drawEllipse(QRectF(cx + 3, cy - 7, 9, 10))
-
-        # Brilho nos olhos
-        painter.setBrush(QColor("#ffffff"))
-        painter.drawEllipse(QRectF(cx - 9, cy - 4, 3.5, 3.5))
-        painter.drawEllipse(QRectF(cx + 6, cy - 4, 3.5, 3.5))
-
-        # Focinho / nariz
-        painter.setBrush(QColor("#0f172a"))
-        painter.drawEllipse(QRectF(cx - 3.5, cy + 3, 7, 4.5))
+        source = self._audio_source() if self._audio_source else None
+        level = getattr(source.audio_capture, "input_level", 0.0) if source and self._state == AssistantState.LISTENING else 0
+        if not isinstance(level, (float, int)):
+            level = 0
+        with QPainter(self) as painter:
+            draw_avatar(painter, self._state, time.monotonic()-self._start, level, self._conversation_active)
 
 
 __all__ = ["FloatingAvatarWidget", "SpeechBubblePopup"]

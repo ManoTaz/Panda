@@ -1,4 +1,4 @@
-"""Full end-to-end integration tests across CLI/GUI bootstrap, all 30 actions, SQLite WAL, and orchestrator."""
+"""Integration tests across CLI/GUI bootstrap, actions, SQLite WAL, and orchestrator."""
 
 from __future__ import annotations
 
@@ -94,7 +94,7 @@ def qapp() -> QApplication:
     return app
 
 
-def test_build_orchestrator_registers_all_30_actions_and_cli_gui_bootstrap(
+def test_build_orchestrator_registers_all_actions_and_cli_gui_bootstrap(
     qapp: QApplication,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -103,7 +103,7 @@ def test_build_orchestrator_registers_all_30_actions_and_cli_gui_bootstrap(
     orchestrator, db = build_orchestrator(data_dir=data_dir, silent_mode=True)
     try:
         specs = orchestrator.registry.list_specs()
-        assert len(specs) == 30
+        assert len(specs) == 35
         assert {s.category for s in specs} == {
             "core",
             "apps",
@@ -112,6 +112,7 @@ def test_build_orchestrator_registers_all_30_actions_and_cli_gui_bootstrap(
             "system",
             "audio",
             "routines",
+            "inspection",
         }
         assert db.applied_migrations() == [1]
     finally:
@@ -188,7 +189,7 @@ def test_full_e2e_voice_routine_music_security_gui_and_wal_persistence(
             ),
         )
         register_all_actions(registry, deps)
-        assert len(registry) == 30
+        assert len(registry) == 35
 
         # Persist preference + multi-step routine with destructive step
         settings_repo.set_many(

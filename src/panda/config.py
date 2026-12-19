@@ -12,6 +12,9 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 logger = logging.getLogger("panda.config")
 
 OVERRIDABLE_SETTING_KEYS: tuple[str, ...] = (
+    "conversation_timeout_s",
+    "conversation_temporary",
+    "conversation_roots",
     "ollama_base_url",
     "ollama_model",
     "ollama_timeout_s",
@@ -103,6 +106,9 @@ class PandaConfig(BaseModel):
     wake_words: str = "panda, ei panda, ok panda"
     wake_word_whisper_model: str = "small"
     context_window_turns: int = Field(default=8, ge=1)
+    conversation_timeout_s: int = Field(default=60, ge=10, le=600)
+    conversation_temporary: bool = True
+    conversation_roots: list[Path] = Field(default_factory=list)
     confirmation_ttl_seconds: int = Field(default=60, ge=1)
 
     @model_validator(mode="before")

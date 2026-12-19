@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QThread, Signal
@@ -16,8 +17,10 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -251,6 +254,23 @@ class VoiceAISettingsView(QWidget):
 
         layout.addWidget(audio_group)
 
+        conversation = QGroupBox("Conversa contínua (Ctrl+Shift+C)")
+        form = QFormLayout(conversation)
+        self.conversation_temporary = QCheckBox("Não salvar a conversa no histórico local")
+        form.addRow(self.conversation_temporary)
+        self.conversation_timeout = QSpinBox()
+        self.conversation_timeout.setRange(10, 600)
+        self.conversation_timeout.setSuffix(" s")
+        form.addRow("Encerrar após inatividade", self.conversation_timeout)
+        self.conversation_roots = QPlainTextEdit()
+        self.conversation_roots.setPlaceholderText("Uma pasta por linha. Apague a linha para retirar a permissão.")
+        self.conversation_roots.setFixedHeight(86)
+        form.addRow("Pastas permitidas", self.conversation_roots)
+        browse = QPushButton("Adicionar pasta…")
+        browse.clicked.connect(self._add_conversation_root)
+        form.addRow("", browse)
+        layout.addWidget(conversation)
+
         # Grupo Avatar Flutuante e Balões
         avatar_group = QGroupBox("Avatar Flutuante e Balões de Diálogo")
         avatar_layout = QVBoxLayout(avatar_group)
@@ -303,6 +323,11 @@ class VoiceAISettingsView(QWidget):
         self.feedback_label.style().polish(self.feedback_label)
         self.feedback_label.setText(text)
         self.feedback_label.show()
+
+    def _add_conversation_root(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Permitir acesso à pasta")
+        if folder:
+            self.conversation_roots.appendPlainText(str(Path(folder)))
 
     def _browse_piper_exe(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -438,12 +463,31 @@ class VoiceAISettingsView(QWidget):
         self.wake_words_input.setText(cfg.wake_words)
         self.wake_word_model_combo.setCurrentText(cfg.wake_word_whisper_model)
         self.wake_word_enabled_checkbox.setChecked(bool(cfg.wake_word_enabled))
+        self.conversation_temporary.setChecked(cfg.conversation_temporary)
+        self.conversation_timeout.setValue(cfg.conversation_timeout_s)
+        self.conversation_roots.setPlainText("\n".join(map(str, cfg.conversation_roots)))
 
         self.floating_avatar_checkbox.setChecked(bool(cfg.floating_avatar_enabled))
         self.speech_bubbles_checkbox.setChecked(bool(cfg.speech_bubbles_enabled))
         self.start_minimized_checkbox.setChecked(bool(cfg.start_minimized_to_avatar))
 
     def save_settings(self) -> bool:
+        if self._orchestrator.conversation_active:
+            self._set_feedback("Encerre a conversa antes de salvar as configurações.", "error")
+            return False
+        roots = []
+        for line in self.conversation_roots.toPlainText().splitlines():
+            if not line.strip():
+                continue
+            path = Path(line.strip())
+            if not path.is_absolute() or not path.is_dir():
+                self._set_feedback(f"Informe uma pasta existente com caminho completo. Verifique {path}", "error")
+                return False
+            if str(path) not in roots:
+                roots.append(str(path))
+        if len(roots) > 16:
+            self._set_feedback("Escolha até 16 pastas para as consultas.", "error")
+            return False
         ollama_url = self.ollama_url_input.text().strip().rstrip("/")
         if not (ollama_url.startswith("http://") or ollama_url.startswith("https://")):
             self._set_feedback("URL do Ollama deve iniciar com http:// ou https://.", "error")
@@ -509,6 +553,9 @@ class VoiceAISettingsView(QWidget):
             "wake_words": wake_words_str,
             "wake_word_whisper_model": wake_word_model,
             "wake_word_enabled": self.wake_word_enabled_checkbox.isChecked(),
+            "conversation_temporary": self.conversation_temporary.isChecked(),
+            "conversation_timeout_s": self.conversation_timeout.value(),
+            "conversation_roots": roots,
             "floating_avatar_enabled": self.floating_avatar_checkbox.isChecked(),
             "speech_bubbles_enabled": self.speech_bubbles_checkbox.isChecked(),
             "start_minimized_to_avatar": self.start_minimized_checkbox.isChecked(),

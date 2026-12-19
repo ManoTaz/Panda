@@ -57,7 +57,9 @@ class SoundDeviceCapture(AudioCaptureBackend):
         self.sample_rate = sample_rate
         self.max_seconds = max_seconds
         self.silence_timeout_s = silence_timeout_s
+        self.input_level = 0.0
         self.silence_threshold = silence_threshold
+        self.cancel_event: threading.Event | None = None
         self._lock = threading.Lock()
         self._stream: Any = None
         self._chunks: list[bytes] = []
@@ -131,7 +133,7 @@ class SoundDeviceCapture(AudioCaptureBackend):
                 device=self.device,
                 blocksize=blocksize,
             ) as stream:
-                while True:
+                while self.cancel_event is None or not self.cancel_event.is_set():
                     now = time.monotonic()
                     if now - start_time >= max_s:
                         break
@@ -141,6 +143,7 @@ class SoundDeviceCapture(AudioCaptureBackend):
                         continue
                     collected.append(chunk)
                     rms = _rms_int16(chunk)
+                    self.input_level = min(1.0, rms / 2400)
                     if rms >= self.silence_threshold:
                         speech_started = True
                         last_voice_time = now
@@ -151,6 +154,8 @@ class SoundDeviceCapture(AudioCaptureBackend):
         except Exception as exc:
             raise AudioCaptureError(f"Erro durante captura de áudio via sounddevice: {exc}") from exc
 
+        if self.cancel_event is not None and not speech_started:
+            return AudioResult.from_pcm(b"", sample_rate=self.sample_rate)
         return AudioResult.from_pcm(b"".join(collected), sample_rate=self.sample_rate, channels=1)
 
     def start_capture(self) -> None:
@@ -217,7 +222,9 @@ class QtAudioCapture(AudioCaptureBackend):
         self.sample_rate = sample_rate
         self.max_seconds = max_seconds
         self.silence_timeout_s = silence_timeout_s
+        self.input_level = 0.0
         self.silence_threshold = silence_threshold
+        self.cancel_event: threading.Event | None = None
         self._lock = threading.Lock()
         self._audio_source: Any = None
         self._io_device: Any = None
@@ -340,7 +347,7 @@ class QtAudioCapture(AudioCaptureBackend):
 
         try:
             app = qt_core.QCoreApplication.instance()
-            while True:
+            while self.cancel_event is None or not self.cancel_event.is_set():
                 now = time.monotonic()
                 if now - start_time >= max_s:
                     break
@@ -351,7 +358,9 @@ class QtAudioCapture(AudioCaptureBackend):
                     available = bytes(io_dev.readAll())
                     if available:
                         collected.append(available)
-                        if _rms_int16(available) >= self.silence_threshold:
+                        rms = _rms_int16(available)
+                        self.input_level = min(1.0, rms / 2400)
+                        if rms >= self.silence_threshold:
                             speech_started = True
                             last_voice_time = now
                 if speech_started and (now - last_voice_time >= silence_s):
@@ -363,6 +372,8 @@ class QtAudioCapture(AudioCaptureBackend):
             if tail_pcm:
                 collected.append(tail_pcm)
 
+        if self.cancel_event is not None and not speech_started:
+            return AudioResult.from_pcm(b"", sample_rate=self.sample_rate)
         return AudioResult.from_pcm(b"".join(collected), sample_rate=self.sample_rate, channels=1)
 
 
