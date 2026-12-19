@@ -85,7 +85,10 @@ def main(data_dir: Path | None = None, *, choose: bool = False) -> int:
         window.force_quit = True
         window.shutdown()
         tray.hide()
-        db.close()
+        try:
+            orchestrator.close()
+        finally:
+            db.close()
 
 
 run_gui = main

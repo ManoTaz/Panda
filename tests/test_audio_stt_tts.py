@@ -6,6 +6,7 @@ import builtins
 import io
 import sys
 import wave
+from threading import Event
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -29,6 +30,33 @@ from panda.tts import (
     WindowsSapiTTSEngine,
     create_tts_engine,
 )
+
+
+@pytest.mark.parametrize("cached", [True, False])
+def test_whisper_warmup_reuses_local_model_or_falls_back(monkeypatch, cached):
+    calls = []
+    started, release = Event(), Event()
+    model = object()
+
+    def factory(size, *, device, compute_type, local_files_only=False):
+        calls.append(local_files_only)
+        if local_files_only:
+            started.set()
+            assert release.wait(3)
+            if not cached:
+                raise FileNotFoundError
+        return model
+
+    monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=factory))
+    engine = FasterWhisperSTT()
+    engine.warm_up_local()
+    assert started.wait(3)
+    engine.warm_up_local()
+    release.set()
+    assert engine._load_model() is model
+    engine.warm_up_local()
+    assert engine._load_model() is model
+    assert calls == ([True] if cached else [True, False])
 
 
 def test_buffer_capture_and_wav_buffer_capture_roundtrip(

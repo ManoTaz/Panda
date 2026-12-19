@@ -198,6 +198,11 @@ class PandaOrchestrator:
         self.silent_mode = not self.silent_mode
         return self.silent_mode
 
+    def close(self) -> None:
+        """Release the HTTP pool after processing has stopped."""
+        if not self._custom_interpreter and isinstance(self.interpreter, OllamaInterpreter):
+            self.interpreter.close()
+
     def reload_settings(self) -> PandaConfig:
         """Reload dynamic settings from SQLite and update runtime adapters."""
         old_config = self.config
@@ -219,19 +224,22 @@ class PandaOrchestrator:
                 or self.stt_engine.device != new_config.whisper_device
                 or self.stt_engine.compute_type != new_config.whisper_compute_type
             )
-            self.stt_engine.model_size = new_config.whisper_model
-            self.stt_engine.device = new_config.whisper_device
-            self.stt_engine.compute_type = new_config.whisper_compute_type
-            self.stt_engine.language = new_config.whisper_language
             if model_changed:
-                self.stt_engine._model = None
+                self.stt_engine = create_stt_engine(new_config)
+            else:
+                self.stt_engine.language = new_config.whisper_language
 
         tts_changed = (
             new_config.tts_backend != old_config.tts_backend
             or new_config.piper_executable != old_config.piper_executable
             or new_config.piper_voice_model != old_config.piper_voice_model
+            or new_config.kokoro_model_path != old_config.kokoro_model_path
+            or new_config.kokoro_voices_path != old_config.kokoro_voices_path
+            or new_config.kokoro_voice != old_config.kokoro_voice
+            or new_config.kokoro_speed != old_config.kokoro_speed
         )
-        if not self._custom_tts or tts_changed:
+        # Keep explicit engines warm. Auto selection must discover newly installed voices.
+        if tts_changed or (not self._custom_tts and new_config.tts_backend == "auto"):
             self.tts_engine = create_tts_engine(new_config)
             self._custom_tts = False
 
@@ -321,6 +329,8 @@ class PandaOrchestrator:
                 )
 
         self._set_state(AssistantState.LISTENING)
+        if not self._custom_stt and isinstance(self.stt_engine, FasterWhisperSTT):
+            self.stt_engine.warm_up_local()
         try:
             audio = self.audio_capture.capture_utterance(
                 max_seconds=self.config.audio_max_seconds,

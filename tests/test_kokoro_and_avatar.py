@@ -141,6 +141,7 @@ def test_voice_ai_view_persists_kokoro_and_avatar_settings(tmp_path: Path) -> No
         view.tts_backend_combo.setCurrentText("kokoro")
         view.kokoro_voice_combo.setCurrentText("pm_alex")
         view.kokoro_speed_spin.setValue(1.15)
+        view.silence_spin.setValue(1.5)
         view.floating_avatar_checkbox.setChecked(False)
         view.speech_bubbles_checkbox.setChecked(False)
         view.start_minimized_checkbox.setChecked(True)
@@ -149,6 +150,13 @@ def test_voice_ai_view_persists_kokoro_and_avatar_settings(tmp_path: Path) -> No
         assert orch.config.tts_backend == "kokoro"
         assert orch.config.kokoro_voice == "pm_alex"
         assert orch.config.kokoro_speed == pytest.approx(1.15)
+        assert orch.config.audio_silence_timeout_s == pytest.approx(1.5)
+        engine = orch.tts_engine
+        orch.reload_settings()
+        assert orch.tts_engine is engine
+        orch.settings_repo.set("kokoro_speed", 1.2)
+        orch.reload_settings()
+        assert orch.tts_engine is not engine
         assert orch.config.floating_avatar_enabled is False
         assert orch.config.speech_bubbles_enabled is False
         assert orch.config.start_minimized_to_avatar is True

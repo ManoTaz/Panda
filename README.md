@@ -49,6 +49,12 @@ python -m panda --voice
 python -m panda --gui
 ```
 
+### Tempo de resposta por voz
+
+Em **Voz e IA**, ajuste **Silêncio para encerrar a fala**. O padrão passou de 1,5 s para 1 s. Aumente para 1,5 s se o Panda cortar comandos com pausas. Valores já salvos têm prioridade sobre o padrão.
+
+Ao iniciar uma captura, o Panda tenta carregar o modelo Whisper local em paralelo. Se o modelo estiver ausente, a transcrição segue o fluxo normal de carregamento. O aquecimento não inicia downloads.
+
 ### Pasta privada
 
 Na primeira abertura com `python -m panda --gui`, escolha uma pasta exclusiva fora do projeto e de repositórios Git. Cancelar encerra a abertura. O Panda lembra o caminho no Registro do Windows. Para trocar, use `python -m panda --choose-data-dir` ou `Panda.exe --choose-data-dir`. A troca não move nem apaga dados antigos.

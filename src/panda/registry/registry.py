@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from copy import deepcopy
 from typing import Any, Callable
 
 from pydantic import BaseModel, ValidationError
@@ -25,6 +26,7 @@ class FunctionRegistry:
 
     def __init__(self) -> None:
         self._specs: dict[str, ActionSpec] = {}
+        self._schemas: dict[str, tuple[type[BaseModel], dict[str, Any]]] = {}
 
     def register(
         self,
@@ -62,6 +64,7 @@ class FunctionRegistry:
             confirmation_predicate=confirmation_predicate,
         )
         self._specs[name] = spec
+        self._schemas.pop(name, None)
         return spec
 
     def register_decorated(
@@ -105,21 +108,28 @@ class FunctionRegistry:
     def clear(self) -> None:
         """Remove todas as ações registradas."""
         self._specs.clear()
+        self._schemas.clear()
 
     def export_ollama_tools(self) -> list[dict[str, Any]]:
         """Exporta as funções registradas no formato de tools da API /api/chat do Ollama."""
         tools: list[dict[str, Any]] = []
-        for spec in self._specs.values():
-            parameters = spec.args_model.model_json_schema()
-            if "additionalProperties" not in parameters:
-                parameters["additionalProperties"] = False
+        for name, spec in self._specs.items():
+            cached = self._schemas.get(name)
+            # ActionSpec é mutável, inclusive o modelo de argumentos.
+            model = spec.args_model
+            if cached is None or cached[0] is not model:
+                parameters = model.model_json_schema()
+                parameters.setdefault("additionalProperties", False)
+                self._schemas[name] = (model, parameters)
+            else:
+                parameters = cached[1]
             tools.append(
                 {
                     "type": "function",
                     "function": {
                         "name": spec.name,
                         "description": spec.description,
-                        "parameters": parameters,
+                        "parameters": deepcopy(parameters),
                     },
                 }
             )

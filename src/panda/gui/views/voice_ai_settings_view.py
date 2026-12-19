@@ -215,6 +215,12 @@ class VoiceAISettingsView(QWidget):
         self.refresh_devices_button.clicked.connect(self.refresh_audio_devices)
         dev_row.addWidget(self.refresh_devices_button)
         audio_form.addRow("Microfone:", dev_row)
+        self.silence_spin = QDoubleSpinBox()
+        self.silence_spin.setRange(0.1, 12.0)
+        self.silence_spin.setSingleStep(0.1)
+        self.silence_spin.setSuffix(" s")
+        self.silence_spin.setToolTip("Aumente se o Panda interromper suas pausas entre palavras.")
+        audio_form.addRow("Silêncio para encerrar a fala:", self.silence_spin)
 
         self.hotkey_input = QLineEdit()
         self.hotkey_input.setPlaceholderText("Ex.: Ctrl+Alt+Space")
@@ -421,6 +427,7 @@ class VoiceAISettingsView(QWidget):
         self.piper_model_input.setText(str(cfg.piper_voice_model) if cfg.piper_voice_model else "")
 
         self._select_audio_device(cfg.audio_input_device)
+        self.silence_spin.setValue(cfg.audio_silence_timeout_s)
         self.hotkey_input.setText(cfg.global_hotkey)
         self.mute_hotkey_input.setText(cfg.mute_hotkey)
         self.wake_words_input.setText(cfg.wake_words)
@@ -491,6 +498,7 @@ class VoiceAISettingsView(QWidget):
             "piper_executable": piper_exe,
             "piper_voice_model": piper_model,
             "audio_input_device": audio_device,
+            "audio_silence_timeout_s": self.silence_spin.value(),
             "global_hotkey": hotkey_str,
             "mute_hotkey": mute_hotkey_str,
             "wake_words": wake_words_str,

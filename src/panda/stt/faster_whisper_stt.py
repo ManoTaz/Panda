@@ -7,6 +7,8 @@ import io
 import math
 from collections import deque
 from collections.abc import Callable, Iterable
+from concurrent.futures import Future
+from threading import Thread
 from typing import TYPE_CHECKING, Any
 
 from panda.audio.base import AudioResult
@@ -48,6 +50,31 @@ class FasterWhisperSTT(SpeechToTextEngine):
         self.beam_size = max(1, int(beam_size))
         self.initial_prompt = initial_prompt
         self._model: Any = None
+        self._warmup: Future[Any] | None = None
+
+    def warm_up_local(self) -> None:
+        """Overlap local model loading with microphone capture on the first turn."""
+        if self._model is not None or self._warmup is not None:
+            return
+        future: Future[Any] = Future()
+        size, device, compute = self.model_size, self.device, self.compute_type
+
+        def load() -> None:
+            try:
+                from faster_whisper import WhisperModel
+
+                model = WhisperModel(size, device=device, compute_type=compute, local_files_only=True)
+            except Exception:
+                # On a cache miss, leave downloads and error reporting to normal transcription.
+                model = None
+            future.set_result(model)
+
+        thread = Thread(target=load, name="PandaWhisper", daemon=True)
+        try:
+            thread.start()
+        except RuntimeError:
+            return
+        self._warmup = future
 
     @staticmethod
     def is_available() -> bool:
@@ -58,6 +85,9 @@ class FasterWhisperSTT(SpeechToTextEngine):
         return True
 
     def _load_model(self) -> Any:
+        if self._warmup is not None:
+            self._model = self._warmup.result()
+            self._warmup = None
         if self._model is not None:
             return self._model
         try:

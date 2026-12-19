@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from threading import Lock
 from typing import Any
 
 import httpx
@@ -101,16 +102,28 @@ class OllamaInterpreter(CommandInterpreter):
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.timeout_s = timeout_s
-        self._external_client = client
+        self._client = client
+        self._owns_client = client is None
+        self._client_lock = Lock()
+        self._closed = False
         self._transport = transport
 
-    def _build_client(self) -> tuple[httpx.Client, bool]:
-        if self._external_client is not None:
-            return self._external_client, False
-        kwargs: dict[str, Any] = {"timeout": self.timeout_s}
-        if self._transport is not None:
-            kwargs["transport"] = self._transport
-        return httpx.Client(**kwargs), True
+    def _get_client(self) -> httpx.Client:
+        with self._client_lock:
+            if self._closed:
+                raise RuntimeError("Interpretador Ollama encerrado.")
+            if self._client is None:
+                self._client = httpx.Client(timeout=self.timeout_s, transport=self._transport)
+            return self._client
+
+    def close(self) -> None:
+        """Release the owned client after all requests finish. Injected clients stay open."""
+        with self._client_lock:
+            if self._closed:
+                return
+            self._closed = True
+            if self._owns_client and self._client is not None:
+                self._client.close()
 
     def interpret(
         self,
@@ -126,9 +139,12 @@ class OllamaInterpreter(CommandInterpreter):
         }
         url = f"{self.base_url}/api/chat"
 
-        client, should_close = self._build_client()
         try:
-            response = client.post(url, json=payload)
+            client = self._get_client()
+            if self._owns_client:
+                response = client.post(url, json=payload, timeout=self.timeout_s)
+            else:
+                response = client.post(url, json=payload)
         except httpx.TimeoutException as exc:
             return InterpretationError(
                 code="ollama_timeout",
@@ -144,12 +160,6 @@ class OllamaInterpreter(CommandInterpreter):
                 code="ollama_unexpected_error",
                 message=f"Erro inesperado ao consultar Ollama: {exc}",
             )
-        finally:
-            if should_close:
-                try:
-                    client.close()
-                except Exception:
-                    pass
 
         if response.status_code >= 400:
             return InterpretationError(

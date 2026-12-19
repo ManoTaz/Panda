@@ -189,7 +189,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
         return 0
     finally:
-        db.close()
+        try:
+            orchestrator.close()
+        finally:
+            db.close()
 
 
 if __name__ == "__main__":

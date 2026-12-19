@@ -95,7 +95,7 @@ class PandaConfig(BaseModel):
     audio_input_device: int | str | None = None
     audio_sample_rate: int = Field(default=16000, gt=0)
     audio_max_seconds: float = Field(default=12.0, gt=0)
-    audio_silence_timeout_s: float = Field(default=1.5, gt=0)
+    audio_silence_timeout_s: float = Field(default=1.0, gt=0)
 
     global_hotkey: str = "Ctrl+Alt+Space"
     mute_hotkey: str = "Ctrl+Alt+M"
