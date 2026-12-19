@@ -113,7 +113,7 @@ def test_floating_avatar_and_bubble_confirmation(tmp_path: Path) -> None:
     avatar.apply_result(
         PipelineResult(
             state=AssistantState.AWAITING_CONFIRMATION,
-            status="confirmation_required",
+            status="awaiting_confirmation",
             message="Deseja desligar o computador?",
             confirmation_token="tok-123",
         )

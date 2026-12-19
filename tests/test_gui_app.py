@@ -481,6 +481,17 @@ def test_status_view_states_confirmation_and_clarification_via_worker(
         assert not window.status_view.confirmation_card.isHidden()
         assert window.status_view.clarification_card.isHidden()
 
+        # A delayed click from a previous request must leave the current card usable.
+        prompt = window.status_view.confirmation_prompt_label.text()
+        replies = []
+        window.worker.result_ready.connect(replies.append)
+        window.submit_confirmation("token-antigo", True)
+        _pump_until(qapp, lambda: bool(replies) and window.status_view.confirm_button.isEnabled()
+                    and not window.worker.is_busy())
+        assert replies[-1].status == "awaiting_confirmation"
+        assert not window.status_view.confirmation_card.isHidden()
+        assert window.status_view.confirmation_prompt_label.text() == prompt
+
         # Click "Confirmar" -> executes restart_computer -> Pronto (IDLE)
         window.status_view.confirm_button.click()
         _pump_until(

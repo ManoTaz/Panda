@@ -325,7 +325,7 @@ class FloatingAvatarWidget(QWidget):
             return
         token = (
             result.confirmation_token
-            if result.status == "confirmation_required" and result.confirmation_token
+            if result.state == AssistantState.AWAITING_CONFIRMATION
             else None
         )
         title = "Confirmação" if token else "Panda"

@@ -98,6 +98,7 @@ _PendingExecMeta = tuple[
     str | None,
     list[str],
     int,
+    dict[str, Any],
 ]
 
 
@@ -737,6 +738,17 @@ class PandaOrchestrator:
 
         pending = self.confirmation_gate.resolve(token, approved)
         if pending is None:
+            active = self.confirmation_gate.get_active()
+            if active is not None:
+                self._set_state(AssistantState.AWAITING_CONFIRMATION)
+                return PipelineResult(
+                    state=AssistantState.AWAITING_CONFIRMATION,
+                    status="awaiting_confirmation",
+                    message=active.prompt,
+                    confirmation_token=active.token,
+                    confirmation_prompt=active.prompt,
+                    history_id=active.history_id,
+                )
             msg = "Nenhuma confirmação pendente encontrada ou token inválido/expirado."
             self._set_state(AssistantState.IDLE)
             return PipelineResult(
@@ -756,6 +768,7 @@ class PandaOrchestrator:
                 transcript,
                 partial_errors,
                 step_count,
+                prior_entities,
             ) = meta
         else:
             (
@@ -766,7 +779,8 @@ class PandaOrchestrator:
                 transcript,
                 partial_errors,
                 step_count,
-            ) = ([], [], [], time.monotonic(), None, [], 0)
+                prior_entities,
+            ) = ([], [], [], time.monotonic(), None, [], 0, {})
 
         if not approved:
             msg = f"Ação '{pending.action_name}' cancelada."
@@ -846,19 +860,23 @@ class PandaOrchestrator:
             action_records=action_records,
             partial_errors=partial_errors,
             step_count=step_count,
+            prior_entities=prior_entities,
         )
 
     def cancel_pending(self) -> None:
         """Cancel any pending confirmation or clarification and return to IDLE."""
         active = self.confirmation_gate.get_active()
-        if active is not None:
-            self._pending_exec_meta.pop(active.token, None)
-            if active.history_id is not None:
+        pending = active or self.confirmation_gate.pop_expired()
+        if pending is not None:
+            self._pending_exec_meta.pop(pending.token, None)
+            if pending.history_id is not None:
                 self.history_repo.update_status(
-                    active.history_id,
+                    pending.history_id,
                     status="cancelled",
-                    confirmation_state="rejected",
-                    assistant_response="Ação cancelada pelo usuário.",
+                    confirmation_state="rejected" if active else "expired",
+                    assistant_response=(
+                        "Ação cancelada pelo usuário." if active else "A confirmação expirou."
+                    ),
                 )
         self.confirmation_gate.clear()
 
@@ -914,12 +932,13 @@ class PandaOrchestrator:
         action_records: list[dict[str, Any]] | None = None,
         partial_errors: list[str] | None = None,
         step_count: int = 0,
+        prior_entities: dict[str, Any] | None = None,
     ) -> PipelineResult:
         exec_actions = list(executed_actions or [])
         collected_msgs = list(messages or [])
         records = list(action_records or [])
         errors = list(partial_errors or [])
-        accumulated_entities: dict[str, Any] = {}
+        accumulated_entities = dict(prior_entities or {})
 
         while queue:
             spec, validated_args, tool_call = queue[0]
@@ -979,6 +998,7 @@ class PandaOrchestrator:
                     transcript,
                     errors,
                     step_count,
+                    accumulated_entities,
                 )
                 self._set_state(AssistantState.AWAITING_CONFIRMATION)
                 self._speak_safely(prompt, speak=speak)
