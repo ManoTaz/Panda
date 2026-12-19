@@ -1,0 +1,310 @@
+"""Ollama HTTP `/api/chat` client implementing CommandInterpreter."""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Any
+
+import httpx
+from pydantic import ValidationError
+
+from panda.ai.base import (
+    AIInterpretation,
+    ClarificationRequired,
+    CommandInterpreter,
+    DirectReply,
+    ExecuteActions,
+    InterpretationContext,
+    InterpretationError,
+    ToolCall,
+)
+from panda.ai.prompts import build_chat_messages
+
+_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
+
+
+def _extract_json_candidate(text: str) -> tuple[str | None, bool]:
+    """Extract a JSON object candidate from model text and indicate if JSON was intended."""
+    stripped = text.strip()
+    if not stripped:
+        return None, False
+
+    fence_match = _JSON_FENCE_RE.search(stripped)
+    if fence_match:
+        return fence_match.group(1).strip(), True
+
+    if stripped.startswith("{") and stripped.endswith("}"):
+        return stripped, True
+
+    if stripped.startswith("{") or "```json" in stripped.lower():
+        return stripped, True
+
+    # Check if a structured JSON object with known control keys is embedded
+    first_brace = stripped.find("{")
+    last_brace = stripped.rfind("}")
+    if first_brace != -1 and last_brace > first_brace:
+        candidate = stripped[first_brace : last_brace + 1]
+        if any(k in candidate for k in ('"tool_calls"', '"kind"', '"clarification"', '"missing_slots"')):
+            return candidate, True
+
+    return None, False
+
+
+def _parse_tool_call_item(raw_item: Any, index: int) -> ToolCall:
+    """Parse either an Ollama native tool_call dict or a flat {name, arguments} dict."""
+    if not isinstance(raw_item, dict):
+        raise ValueError(f"Tool call #{index} inválido: esperado objeto JSON.")
+
+    call_id = str(raw_item.get("id") or "")
+    if "function" in raw_item and isinstance(raw_item["function"], dict):
+        fn = raw_item["function"]
+        name = fn.get("name")
+        raw_args = fn.get("arguments", {})
+    else:
+        name = raw_item.get("name")
+        raw_args = raw_item.get("arguments", {})
+
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError(f"Tool call #{index} sem nome de função válido.")
+
+    if isinstance(raw_args, str):
+        raw_args = raw_args.strip()
+        if not raw_args:
+            parsed_args: dict[str, Any] = {}
+        else:
+            decoded = json.loads(raw_args)
+            if not isinstance(decoded, dict):
+                raise ValueError(f"Argumentos da função '{name}' devem ser um objeto JSON.")
+            parsed_args = decoded
+    elif raw_args is None:
+        parsed_args = {}
+    elif isinstance(raw_args, dict):
+        parsed_args = raw_args
+    else:
+        raise ValueError(f"Argumentos inválidos para função '{name}'.")
+
+    return ToolCall(id=call_id, name=name.strip(), arguments=parsed_args)
+
+
+class OllamaInterpreter(CommandInterpreter):
+    """Local LLM interpreter backed by Ollama `/api/chat` over HTTP."""
+
+    def __init__(
+        self,
+        base_url: str = "http://127.0.0.1:11434",
+        model: str = "qwen2.5:7b",
+        timeout_s: float = 30.0,
+        client: httpx.Client | None = None,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.model = model
+        self.timeout_s = timeout_s
+        self._external_client = client
+        self._transport = transport
+
+    def _build_client(self) -> tuple[httpx.Client, bool]:
+        if self._external_client is not None:
+            return self._external_client, False
+        kwargs: dict[str, Any] = {"timeout": self.timeout_s}
+        if self._transport is not None:
+            kwargs["transport"] = self._transport
+        return httpx.Client(**kwargs), True
+
+    def interpret(
+        self,
+        ctx: InterpretationContext,
+        tools: list[dict[str, Any]],
+    ) -> AIInterpretation:
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": build_chat_messages(ctx),
+            "tools": tools,
+            "stream": False,
+            "options": {"temperature": 0.1},
+        }
+        url = f"{self.base_url}/api/chat"
+
+        client, should_close = self._build_client()
+        try:
+            response = client.post(url, json=payload)
+        except httpx.TimeoutException as exc:
+            return InterpretationError(
+                code="ollama_timeout",
+                message=f"Tempo limite excedido ao consultar Ollama ({self.timeout_s}s): {exc}",
+            )
+        except httpx.HTTPError as exc:
+            return InterpretationError(
+                code="ollama_unavailable",
+                message=f"Não foi possível conectar ao Ollama em {self.base_url}: {exc}",
+            )
+        except Exception as exc:
+            return InterpretationError(
+                code="ollama_unexpected_error",
+                message=f"Erro inesperado ao consultar Ollama: {exc}",
+            )
+        finally:
+            if should_close:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+
+        if response.status_code >= 400:
+            return InterpretationError(
+                code="ollama_http_error",
+                message=f"Ollama retornou erro HTTP {response.status_code}.",
+                raw_output=response.text,
+            )
+
+        try:
+            data = response.json()
+        except Exception as exc:
+            return InterpretationError(
+                code="invalid_response_json",
+                message=f"Resposta do Ollama não é um JSON válido: {exc}",
+                raw_output=response.text,
+            )
+
+        if not isinstance(data, dict):
+            return InterpretationError(
+                code="invalid_response_payload",
+                message="Resposta do Ollama não é um objeto JSON.",
+                raw_output=response.text,
+            )
+
+        if "error" in data and data["error"]:
+            return InterpretationError(
+                code="ollama_api_error",
+                message=f"Erro da API Ollama: {data['error']}",
+                raw_output=response.text,
+            )
+
+        message = data.get("message")
+        if not isinstance(message, dict):
+            return InterpretationError(
+                code="missing_message",
+                message="Resposta do Ollama sem campo 'message'.",
+                raw_output=response.text,
+            )
+
+        content = str(message.get("content") or "").strip()
+        raw_tool_calls = message.get("tool_calls")
+
+        # 1. Native Ollama tool_calls
+        if isinstance(raw_tool_calls, list) and len(raw_tool_calls) > 0:
+            try:
+                calls = [
+                    _parse_tool_call_item(item, idx)
+                    for idx, item in enumerate(raw_tool_calls)
+                ]
+            except (ValueError, json.JSONDecodeError, ValidationError) as exc:
+                return InterpretationError(
+                    code="invalid_tool_calls",
+                    message=f"Falha ao interpretar tool_calls do modelo: {exc}",
+                    raw_output=json.dumps(raw_tool_calls, ensure_ascii=False),
+                )
+            return ExecuteActions(
+                calls=calls,
+                assistant_message=content or None,
+            )
+
+        # 2. Structured JSON fallback inside message.content
+        json_candidate, intended_json = _extract_json_candidate(content)
+        if intended_json and json_candidate is not None:
+            try:
+                parsed = json.loads(json_candidate)
+            except json.JSONDecodeError as exc:
+                return InterpretationError(
+                    code="invalid_structured_json",
+                    message=f"JSON estruturado retornado pelo modelo é inválido: {exc}",
+                    raw_output=content,
+                )
+
+            if not isinstance(parsed, dict):
+                return InterpretationError(
+                    code="invalid_structured_payload",
+                    message="JSON estruturado deve ser um objeto.",
+                    raw_output=content,
+                )
+
+            return self._interpret_structured_dict(parsed, content)
+
+        # 3. Plain conversational pt-BR text
+        if content:
+            return DirectReply(message=content)
+
+        return InterpretationError(
+            code="empty_response",
+            message="O modelo retornou uma mensagem vazia.",
+            raw_output=response.text,
+        )
+
+    @staticmethod
+    def _interpret_structured_dict(parsed: dict[str, Any], raw_content: str) -> AIInterpretation:
+        kind = parsed.get("kind")
+
+        if kind == "clarification" or (
+            "question" in parsed and ("missing_slots" in parsed or "options" in parsed)
+        ):
+            try:
+                return ClarificationRequired(
+                    question=str(parsed["question"]),
+                    options=[str(o) for o in (parsed.get("options") or [])],
+                    missing_slots=[str(s) for s in (parsed.get("missing_slots") or [])],
+                )
+            except (KeyError, TypeError, ValidationError) as exc:
+                return InterpretationError(
+                    code="invalid_clarification_payload",
+                    message=f"Payload de esclarecimento inválido: {exc}",
+                    raw_output=raw_content,
+                )
+
+        if "tool_calls" in parsed or (kind == "execute" and "calls" in parsed):
+            raw_calls = parsed.get("tool_calls") if "tool_calls" in parsed else parsed.get("calls")
+            if not isinstance(raw_calls, list) or not raw_calls:
+                return InterpretationError(
+                    code="empty_tool_calls",
+                    message="Lista 'tool_calls' vazia ou inválida no JSON estruturado.",
+                    raw_output=raw_content,
+                )
+            try:
+                calls = [
+                    _parse_tool_call_item(item, idx)
+                    for idx, item in enumerate(raw_calls)
+                ]
+            except (ValueError, json.JSONDecodeError, ValidationError) as exc:
+                return InterpretationError(
+                    code="invalid_tool_calls",
+                    message=f"Falha ao validar tool_calls do JSON estruturado: {exc}",
+                    raw_output=raw_content,
+                )
+            assistant_msg = parsed.get("assistant_message") or parsed.get("message")
+            return ExecuteActions(
+                calls=calls,
+                assistant_message=str(assistant_msg) if assistant_msg else None,
+            )
+
+        if "name" in parsed and "arguments" in parsed:
+            try:
+                call = _parse_tool_call_item(parsed, 0)
+            except (ValueError, json.JSONDecodeError, ValidationError) as exc:
+                return InterpretationError(
+                    code="invalid_tool_calls",
+                    message=f"Falha ao validar chamada única no JSON estruturado: {exc}",
+                    raw_output=raw_content,
+                )
+            return ExecuteActions(calls=[call])
+
+        if kind == "reply" and "message" in parsed:
+            return DirectReply(message=str(parsed["message"]))
+
+        if "message" in parsed and len(parsed) == 1:
+            return DirectReply(message=str(parsed["message"]))
+
+        return InterpretationError(
+            code="unrecognized_structured_json",
+            message="Objeto JSON retornado pelo modelo não corresponde a nenhum contrato esperado.",
+            raw_output=raw_content,
+        )

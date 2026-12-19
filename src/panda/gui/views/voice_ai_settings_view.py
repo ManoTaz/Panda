@@ -1,0 +1,513 @@
+"""Tela 6: Configurações de Voz, STT, TTS, Ollama e Atalho Global."""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from PySide6.QtCore import QThread, Signal
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
+)
+
+from panda.audio.base import AudioDeviceInfo
+from panda.audio.capture import create_audio_capture
+from panda.core.orchestrator import PandaOrchestrator
+from panda.gui.hotkey import parse_hotkey
+from panda.storage.repositories import SettingsRepo
+from panda.tts.kokoro_tts import (
+    KOKORO_PTBR_VOICES,
+    default_kokoro_models_dir,
+    download_kokoro_models,
+)
+
+logger = logging.getLogger("panda.gui.views.voice_ai")
+
+
+class _KokoroDownloadThread(QThread):
+    """Thread em segundo plano para baixar modelo Kokoro INT8 e vozes."""
+
+    succeeded = Signal(str, str)
+    failed = Signal(str)
+
+    def __init__(self, target_dir: Any, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._target_dir = target_dir
+
+    def run(self) -> None:
+        try:
+            model_path, voices_path = download_kokoro_models(self._target_dir, variant="int8")
+            self.succeeded.emit(str(model_path), str(voices_path))
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class VoiceAISettingsView(QWidget):
+    """Configurações de IA local (Ollama), Whisper STT, Kokoro/Piper/SAPI TTS, Microfone e Avatar."""
+
+    hotkey_changed = Signal(str)
+    mute_hotkey_changed = Signal(str)
+    settings_saved = Signal()
+
+    def __init__(
+        self,
+        settings_repo: SettingsRepo,
+        orchestrator: PandaOrchestrator,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._settings_repo = settings_repo
+        self._orchestrator = orchestrator
+
+        self._build_ui()
+        self.refresh_audio_devices()
+        self.load_from_config()
+
+    def _build_ui(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(20, 20, 20, 20)
+        outer.setSpacing(12)
+
+        header = QHBoxLayout()
+        title = QLabel("Configurações de Voz e IA")
+        title.setObjectName("PageTitle")
+        header.addWidget(title)
+        header.addStretch(1)
+        outer.addLayout(header)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        container = QWidget()
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(0, 0, 6, 0)
+        layout.setSpacing(12)
+
+        # Grupo Ollama
+        ollama_group = QGroupBox("IA Local (Ollama)")
+        ollama_form = QFormLayout(ollama_group)
+        ollama_form.setSpacing(8)
+
+        self.ollama_url_input = QLineEdit()
+        self.ollama_url_input.setPlaceholderText("http://127.0.0.1:11434")
+        ollama_form.addRow("URL do Ollama:", self.ollama_url_input)
+
+        self.ollama_model_input = QLineEdit()
+        self.ollama_model_input.setPlaceholderText("qwen2.5:7b")
+        ollama_form.addRow("Modelo:", self.ollama_model_input)
+
+        self.ollama_timeout_spin = QDoubleSpinBox()
+        self.ollama_timeout_spin.setRange(1.0, 300.0)
+        self.ollama_timeout_spin.setDecimals(1)
+        self.ollama_timeout_spin.setSuffix(" s")
+        ollama_form.addRow("Timeout (segundos):", self.ollama_timeout_spin)
+
+        layout.addWidget(ollama_group)
+
+        # Grupo Whisper STT
+        whisper_group = QGroupBox("Reconhecimento de Fala (Whisper STT)")
+        whisper_form = QFormLayout(whisper_group)
+        whisper_form.setSpacing(8)
+
+        self.whisper_model_combo = QComboBox()
+        self.whisper_model_combo.setEditable(True)
+        self.whisper_model_combo.addItems(["tiny", "base", "small", "medium", "large-v3-turbo", "large-v3"])
+        whisper_form.addRow("Modelo Whisper:", self.whisper_model_combo)
+
+        self.whisper_device_combo = QComboBox()
+        self.whisper_device_combo.addItems(["cpu", "cuda", "auto"])
+        whisper_form.addRow("Dispositivo:", self.whisper_device_combo)
+
+        self.whisper_compute_combo = QComboBox()
+        self.whisper_compute_combo.setEditable(True)
+        self.whisper_compute_combo.addItems(["int8", "int8_float16", "float16", "float32"])
+        whisper_form.addRow("Precisão (compute_type):", self.whisper_compute_combo)
+
+        self.whisper_language_input = QLineEdit()
+        self.whisper_language_input.setPlaceholderText("pt")
+        whisper_form.addRow("Idioma:", self.whisper_language_input)
+
+        layout.addWidget(whisper_group)
+
+        # Grupo TTS
+        tts_group = QGroupBox("Síntese de Voz (TTS)")
+        tts_form = QFormLayout(tts_group)
+        tts_form.setSpacing(8)
+
+        self.tts_backend_combo = QComboBox()
+        self.tts_backend_combo.addItems(["auto", "kokoro", "piper", "sapi", "none"])
+        tts_form.addRow("Backend TTS:", self.tts_backend_combo)
+
+        kokoro_model_row = QHBoxLayout()
+        self.kokoro_model_input = QLineEdit()
+        self.kokoro_model_input.setPlaceholderText("Auto (<data_dir>/models/kokoro/kokoro-v1.0.int8.onnx)")
+        kokoro_model_row.addWidget(self.kokoro_model_input, 1)
+        self.browse_kokoro_model_button = QPushButton("Procurar...")
+        self.browse_kokoro_model_button.clicked.connect(self._browse_kokoro_model)
+        kokoro_model_row.addWidget(self.browse_kokoro_model_button)
+        tts_form.addRow("Modelo Kokoro (.onnx):", kokoro_model_row)
+
+        kokoro_voices_row = QHBoxLayout()
+        self.kokoro_voices_input = QLineEdit()
+        self.kokoro_voices_input.setPlaceholderText("Auto (<data_dir>/models/kokoro/voices-v1.0.bin)")
+        kokoro_voices_row.addWidget(self.kokoro_voices_input, 1)
+        self.browse_kokoro_voices_button = QPushButton("Procurar...")
+        self.browse_kokoro_voices_button.clicked.connect(self._browse_kokoro_voices)
+        kokoro_voices_row.addWidget(self.browse_kokoro_voices_button)
+        tts_form.addRow("Vozes Kokoro (.bin):", kokoro_voices_row)
+
+        kokoro_voice_row = QHBoxLayout()
+        self.kokoro_voice_combo = QComboBox()
+        self.kokoro_voice_combo.setEditable(True)
+        self.kokoro_voice_combo.addItems(list(KOKORO_PTBR_VOICES))
+        kokoro_voice_row.addWidget(self.kokoro_voice_combo, 1)
+        self.download_kokoro_button = QPushButton("Baixar Kokoro INT8 (~142 MB)")
+        self.download_kokoro_button.clicked.connect(self._start_kokoro_download)
+        kokoro_voice_row.addWidget(self.download_kokoro_button)
+        tts_form.addRow("Voz Kokoro (pt-BR):", kokoro_voice_row)
+
+        self.kokoro_speed_spin = QDoubleSpinBox()
+        self.kokoro_speed_spin.setRange(0.5, 2.0)
+        self.kokoro_speed_spin.setSingleStep(0.05)
+        self.kokoro_speed_spin.setDecimals(2)
+        tts_form.addRow("Velocidade Kokoro:", self.kokoro_speed_spin)
+
+        piper_exe_row = QHBoxLayout()
+        self.piper_exe_input = QLineEdit()
+        self.piper_exe_input.setPlaceholderText("Caminho opcional para piper.exe")
+        piper_exe_row.addWidget(self.piper_exe_input, 1)
+        self.browse_piper_exe_button = QPushButton("Procurar...")
+        self.browse_piper_exe_button.clicked.connect(self._browse_piper_exe)
+        piper_exe_row.addWidget(self.browse_piper_exe_button)
+        tts_form.addRow("Executável Piper:", piper_exe_row)
+
+        piper_model_row = QHBoxLayout()
+        self.piper_model_input = QLineEdit()
+        self.piper_model_input.setPlaceholderText("Caminho opcional para modelo .onnx do Piper")
+        piper_model_row.addWidget(self.piper_model_input, 1)
+        self.browse_piper_model_button = QPushButton("Procurar...")
+        self.browse_piper_model_button.clicked.connect(self._browse_piper_model)
+        piper_model_row.addWidget(self.browse_piper_model_button)
+        tts_form.addRow("Modelo de Voz (.onnx):", piper_model_row)
+
+        layout.addWidget(tts_group)
+
+        # Grupo Microfone & Atalho Global
+        audio_group = QGroupBox("Entrada de Áudio e Atalho Global")
+        audio_form = QFormLayout(audio_group)
+        audio_form.setSpacing(8)
+
+        dev_row = QHBoxLayout()
+        self.audio_device_combo = QComboBox()
+        dev_row.addWidget(self.audio_device_combo, 1)
+        self.refresh_devices_button = QPushButton("Atualizar Dispositivos")
+        self.refresh_devices_button.clicked.connect(self.refresh_audio_devices)
+        dev_row.addWidget(self.refresh_devices_button)
+        audio_form.addRow("Microfone:", dev_row)
+
+        self.hotkey_input = QLineEdit()
+        self.hotkey_input.setPlaceholderText("Ex.: Ctrl+Alt+Space")
+        audio_form.addRow("Atalho Global:", self.hotkey_input)
+
+        self.mute_hotkey_input = QLineEdit()
+        self.mute_hotkey_input.setPlaceholderText("Ex.: Ctrl+Alt+M")
+        audio_form.addRow("Atalho Mutar Escuta:", self.mute_hotkey_input)
+
+        self.wake_words_input = QLineEdit()
+        self.wake_words_input.setPlaceholderText("panda, ei panda, ok panda")
+        audio_form.addRow("Palavras de Ativação:", self.wake_words_input)
+
+        self.wake_word_model_combo = QComboBox()
+        self.wake_word_model_combo.setEditable(True)
+        self.wake_word_model_combo.addItems(["tiny", "base", "small"])
+        audio_form.addRow("Modelo Whisper (Ativação):", self.wake_word_model_combo)
+
+        self.wake_word_enabled_checkbox = QCheckBox(
+            "Ativar escuta contínua por palavra de ativação ao iniciar"
+        )
+        audio_form.addRow("", self.wake_word_enabled_checkbox)
+
+        layout.addWidget(audio_group)
+
+        # Grupo Avatar Flutuante e Balões
+        avatar_group = QGroupBox("Avatar Flutuante e Balões de Diálogo")
+        avatar_layout = QVBoxLayout(avatar_group)
+        avatar_layout.setSpacing(6)
+
+        self.floating_avatar_checkbox = QCheckBox(
+            "Exibir avatar flutuante do Panda no canto da tela"
+        )
+        self.speech_bubbles_checkbox = QCheckBox(
+            "Responder com balões de diálogo no avatar"
+        )
+        self.start_minimized_checkbox = QCheckBox(
+            "Iniciar apenas no avatar/bandeja (ocultar janela principal)"
+        )
+        avatar_layout.addWidget(self.floating_avatar_checkbox)
+        avatar_layout.addWidget(self.speech_bubbles_checkbox)
+        avatar_layout.addWidget(self.start_minimized_checkbox)
+
+        layout.addWidget(avatar_group)
+        layout.addStretch(1)
+
+        scroll.setWidget(container)
+        outer.addWidget(scroll, 1)
+
+        self.feedback_label = QLabel("")
+        self.feedback_label.setWordWrap(True)
+        self.feedback_label.hide()
+        outer.addWidget(self.feedback_label)
+
+        btn_row = QHBoxLayout()
+        self.reload_button = QPushButton("Recarregar")
+        self.reload_button.clicked.connect(self.load_from_config)
+        btn_row.addWidget(self.reload_button)
+        btn_row.addStretch(1)
+
+        self.save_button = QPushButton("Salvar Configurações")
+        self.save_button.setObjectName("PrimaryButton")
+        self.save_button.clicked.connect(self.save_settings)
+        btn_row.addWidget(self.save_button)
+        outer.addLayout(btn_row)
+
+    def _set_feedback(self, text: str, kind: str = "success") -> None:
+        obj_name = {
+            "success": "FeedbackSuccess",
+            "error": "FeedbackError",
+            "warning": "FeedbackWarning",
+        }.get(kind, "FeedbackSuccess")
+        self.feedback_label.setObjectName(obj_name)
+        self.feedback_label.style().unpolish(self.feedback_label)
+        self.feedback_label.style().polish(self.feedback_label)
+        self.feedback_label.setText(text)
+        self.feedback_label.show()
+
+    def _browse_piper_exe(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Selecionar Executável Piper",
+            "",
+            "Executáveis (*.exe);;Todos os Arquivos (*.*)",
+        )
+        if path:
+            self.piper_exe_input.setText(path)
+
+    def _browse_piper_model(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Selecionar Modelo ONNX do Piper",
+            "",
+            "Modelos ONNX (*.onnx);;Todos os Arquivos (*.*)",
+        )
+        if path:
+            self.piper_model_input.setText(path)
+
+    def _browse_kokoro_model(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Selecionar Modelo ONNX do Kokoro",
+            "",
+            "Modelos ONNX (*.onnx);;Todos os Arquivos (*.*)",
+        )
+        if path:
+            self.kokoro_model_input.setText(path)
+
+    def _browse_kokoro_voices(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Selecionar Arquivo de Vozes Kokoro",
+            "",
+            "Binários (*.bin);;Todos os Arquivos (*.*)",
+        )
+        if path:
+            self.kokoro_voices_input.setText(path)
+
+    def _start_kokoro_download(self) -> None:
+        self.download_kokoro_button.setEnabled(False)
+        self._set_feedback("Baixando modelo Kokoro INT8 e vozes para a pasta de dados...", "warning")
+        target_dir = default_kokoro_models_dir(self._orchestrator.config.data_dir)
+        self._download_thread = _KokoroDownloadThread(target_dir, self)
+        self._download_thread.succeeded.connect(self._on_kokoro_download_ok)
+        self._download_thread.failed.connect(self._on_kokoro_download_failed)
+        self._download_thread.start()
+
+    def _on_kokoro_download_ok(self, model_path: str, voices_path: str) -> None:
+        self.download_kokoro_button.setEnabled(True)
+        self.kokoro_model_input.setText(model_path)
+        self.kokoro_voices_input.setText(voices_path)
+        idx = self.tts_backend_combo.findText("kokoro")
+        if idx >= 0:
+            self.tts_backend_combo.setCurrentIndex(idx)
+        self._set_feedback(
+            "Modelos do Kokoro baixados! Clique em 'Salvar Configurações' para ativar.",
+            "success",
+        )
+
+    def _on_kokoro_download_failed(self, err: str) -> None:
+        self.download_kokoro_button.setEnabled(True)
+        self._set_feedback(f"Falha ao baixar Kokoro: {err}", "error")
+
+    def _discover_input_devices(self) -> list[AudioDeviceInfo]:
+        capture = self._orchestrator.audio_capture
+        if capture is None:
+            try:
+                capture = create_audio_capture(self._orchestrator.config)
+            except Exception:
+                return []
+        try:
+            return list(capture.list_input_devices())
+        except Exception as exc:
+            logger.debug("Não foi possível listar dispositivos de entrada: %s", exc)
+            return []
+
+    def refresh_audio_devices(self) -> None:
+        current_data = self.audio_device_combo.currentData()
+        self.audio_device_combo.clear()
+        self.audio_device_combo.addItem("Padrão do Sistema", None)
+
+        devices = self._discover_input_devices()
+        for dev in devices:
+            suffix = " (Padrão)" if dev.is_default else ""
+            label = f"[{dev.index}] {dev.name}{suffix}"
+            self.audio_device_combo.addItem(label, dev.index)
+
+        if current_data is not None:
+            self._select_audio_device(current_data)
+
+    def _select_audio_device(self, device_val: Any) -> None:
+        if device_val is None or device_val == "":
+            self.audio_device_combo.setCurrentIndex(0)
+            return
+        for idx in range(self.audio_device_combo.count()):
+            if self.audio_device_combo.itemData(idx) == device_val:
+                self.audio_device_combo.setCurrentIndex(idx)
+                return
+        # Caso o dispositivo configurado não esteja listado no momento, preserva-o
+        self.audio_device_combo.addItem(f"Configurado ({device_val})", device_val)
+        self.audio_device_combo.setCurrentIndex(self.audio_device_combo.count() - 1)
+
+    def load_from_config(self) -> None:
+        cfg = self._orchestrator.config
+        self.ollama_url_input.setText(cfg.ollama_base_url)
+        self.ollama_model_input.setText(cfg.ollama_model)
+        self.ollama_timeout_spin.setValue(float(cfg.ollama_timeout_s))
+
+        self.whisper_model_combo.setCurrentText(cfg.whisper_model)
+        dev_idx = self.whisper_device_combo.findText(cfg.whisper_device)
+        if dev_idx >= 0:
+            self.whisper_device_combo.setCurrentIndex(dev_idx)
+        self.whisper_compute_combo.setCurrentText(cfg.whisper_compute_type)
+        self.whisper_language_input.setText(cfg.whisper_language)
+
+        tts_idx = self.tts_backend_combo.findText(cfg.tts_backend)
+        if tts_idx >= 0:
+            self.tts_backend_combo.setCurrentIndex(tts_idx)
+        self.kokoro_model_input.setText(str(cfg.kokoro_model_path) if cfg.kokoro_model_path else "")
+        self.kokoro_voices_input.setText(str(cfg.kokoro_voices_path) if cfg.kokoro_voices_path else "")
+        self.kokoro_voice_combo.setCurrentText(cfg.kokoro_voice)
+        self.kokoro_speed_spin.setValue(float(cfg.kokoro_speed))
+        self.piper_exe_input.setText(str(cfg.piper_executable) if cfg.piper_executable else "")
+        self.piper_model_input.setText(str(cfg.piper_voice_model) if cfg.piper_voice_model else "")
+
+        self._select_audio_device(cfg.audio_input_device)
+        self.hotkey_input.setText(cfg.global_hotkey)
+        self.mute_hotkey_input.setText(cfg.mute_hotkey)
+        self.wake_words_input.setText(cfg.wake_words)
+        self.wake_word_model_combo.setCurrentText(cfg.wake_word_whisper_model)
+        self.wake_word_enabled_checkbox.setChecked(bool(cfg.wake_word_enabled))
+
+        self.floating_avatar_checkbox.setChecked(bool(cfg.floating_avatar_enabled))
+        self.speech_bubbles_checkbox.setChecked(bool(cfg.speech_bubbles_enabled))
+        self.start_minimized_checkbox.setChecked(bool(cfg.start_minimized_to_avatar))
+
+    def save_settings(self) -> bool:
+        ollama_url = self.ollama_url_input.text().strip().rstrip("/")
+        if not (ollama_url.startswith("http://") or ollama_url.startswith("https://")):
+            self._set_feedback("URL do Ollama deve iniciar com http:// ou https://.", "error")
+            return False
+
+        ollama_model = self.ollama_model_input.text().strip()
+        if not ollama_model:
+            self._set_feedback("Informe o modelo do Ollama.", "error")
+            return False
+
+        whisper_model = self.whisper_model_combo.currentText().strip()
+        whisper_device = self.whisper_device_combo.currentText().strip()
+        whisper_compute = self.whisper_compute_combo.currentText().strip()
+        whisper_lang = self.whisper_language_input.text().strip() or "pt"
+        if not whisper_model:
+            self._set_feedback("Informe o modelo Whisper.", "error")
+            return False
+
+        hotkey_str = self.hotkey_input.text().strip()
+        try:
+            parse_hotkey(hotkey_str)
+        except ValueError as exc:
+            self._set_feedback(f"Atalho global inválido: {exc}", "error")
+            return False
+
+        mute_hotkey_str = self.mute_hotkey_input.text().strip()
+        try:
+            parse_hotkey(mute_hotkey_str)
+        except ValueError as exc:
+            self._set_feedback(f"Atalho de mutar escuta inválido: {exc}", "error")
+            return False
+
+        wake_words_str = self.wake_words_input.text().strip() or "panda, ei panda, ok panda"
+        wake_word_model = self.wake_word_model_combo.currentText().strip() or "tiny"
+
+        piper_exe = self.piper_exe_input.text().strip() or None
+        piper_model = self.piper_model_input.text().strip() or None
+        kokoro_model = self.kokoro_model_input.text().strip() or None
+        kokoro_voices = self.kokoro_voices_input.text().strip() or None
+        kokoro_voice = self.kokoro_voice_combo.currentText().strip() or "pf_dora"
+        tts_backend = self.tts_backend_combo.currentText().strip()
+        audio_device = self.audio_device_combo.currentData()
+
+        payload: dict[str, Any] = {
+            "ollama_base_url": ollama_url,
+            "ollama_model": ollama_model,
+            "ollama_timeout_s": float(self.ollama_timeout_spin.value()),
+            "whisper_model": whisper_model,
+            "whisper_device": whisper_device,
+            "whisper_compute_type": whisper_compute,
+            "whisper_language": whisper_lang,
+            "tts_backend": tts_backend,
+            "kokoro_model_path": kokoro_model,
+            "kokoro_voices_path": kokoro_voices,
+            "kokoro_voice": kokoro_voice,
+            "kokoro_speed": float(self.kokoro_speed_spin.value()),
+            "piper_executable": piper_exe,
+            "piper_voice_model": piper_model,
+            "audio_input_device": audio_device,
+            "global_hotkey": hotkey_str,
+            "mute_hotkey": mute_hotkey_str,
+            "wake_words": wake_words_str,
+            "wake_word_whisper_model": wake_word_model,
+            "wake_word_enabled": self.wake_word_enabled_checkbox.isChecked(),
+            "floating_avatar_enabled": self.floating_avatar_checkbox.isChecked(),
+            "speech_bubbles_enabled": self.speech_bubbles_checkbox.isChecked(),
+            "start_minimized_to_avatar": self.start_minimized_checkbox.isChecked(),
+        }
+
+        self._settings_repo.set_many(payload)
+        self._orchestrator.reload_settings()
+        self.hotkey_changed.emit(hotkey_str)
+        self.mute_hotkey_changed.emit(mute_hotkey_str)
+        self.settings_saved.emit()
+        self._set_feedback("Configurações de Voz e IA salvas e recarregadas.", "success")
+        return True
+
+
+__all__ = ["VoiceAISettingsView"]

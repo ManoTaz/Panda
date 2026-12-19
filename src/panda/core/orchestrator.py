@@ -1,0 +1,1288 @@
+"""End-to-end orchestrator state machine for Panda."""
+
+from __future__ import annotations
+
+import logging
+import time
+from collections import deque
+from enum import Enum
+from typing import Any, Callable
+
+from pydantic import BaseModel, Field
+
+from panda.ai.base import (
+    ClarificationRequired,
+    CommandInterpreter,
+    DirectReply,
+    ExecuteActions,
+    InterpretationContext,
+    InterpretationError,
+)
+from panda.ai.ollama_client import OllamaInterpreter
+from panda.audio.base import AudioCaptureBackend, AudioCaptureError
+from panda.audio.capture import create_audio_capture
+from panda.config import PandaConfig, load_effective_config
+from panda.core.context import ContextWindow
+from panda.registry.registry import FunctionRegistry
+from panda.registry.schema import (
+    ActionDependencies,
+    ActionNotFoundError,
+    ActionSpec,
+    ActionValidationError,
+    ToolCall,
+)
+from panda.registry.security import ConfirmationGate, PendingConfirmation
+from panda.storage.database import DatabaseManager
+from panda.storage.models import CommandHistoryEntry
+from panda.storage.repositories import (
+    AppsRepo,
+    HistoryRepo,
+    RoutinesRepo,
+    SettingsRepo,
+    SitesRepo,
+)
+from panda.stt.base import SpeechToTextEngine, STTUnavailableError
+from panda.stt.faster_whisper_stt import FasterWhisperSTT, create_stt_engine
+from panda.tts import create_tts_engine
+from panda.tts.base import TextToSpeechEngine
+
+logger = logging.getLogger("panda.core.orchestrator")
+
+
+class AssistantState(str, Enum):
+    """Explicit lifecycle states for the assistant pipeline."""
+
+    IDLE = "idle"
+    LISTENING = "listening"
+    TRANSCRIBING = "transcribing"
+    INTERPRETING = "interpreting"
+    AWAITING_CONFIRMATION = "awaiting_confirmation"
+    AWAITING_CLARIFICATION = "awaiting_clarification"
+    EXECUTING = "executing"
+    RESPONDING = "responding"
+
+
+class PipelineResult(BaseModel):
+    """Structured result returned by PandaOrchestrator to CLI and GUI callers."""
+
+    state: AssistantState
+    status: str
+    transcript: str | None = None
+    message: str
+    confirmation_token: str | None = None
+    confirmation_prompt: str | None = None
+    clarification_question: str | None = None
+    clarification_options: list[str] = Field(default_factory=list)
+    error_message: str | None = None
+    history_id: int | None = None
+    actions_executed: list[str] = Field(default_factory=list)
+
+
+class PendingClarification(BaseModel):
+    """Tracks an unanswered clarification request waiting for the user's reply."""
+
+    original_text: str
+    question: str
+    options: list[str] = Field(default_factory=list)
+    missing_slots: list[str] = Field(default_factory=list)
+    source: str = "text"
+    history_id: int | None = None
+
+
+MAX_EXECUTION_STEPS = 64
+_PendingExecMeta = tuple[
+    list[str],
+    list[str],
+    list[dict[str, Any]],
+    float,
+    str | None,
+    list[str],
+    int,
+]
+
+
+class PandaOrchestrator:
+    """Coordinates audio capture, STT, AI interpretation, security gate, execution, history, and TTS."""
+
+    MAX_EXECUTION_STEPS = MAX_EXECUTION_STEPS
+
+    def __init__(
+        self,
+        config: PandaConfig,
+        db: DatabaseManager,
+        settings_repo: SettingsRepo,
+        apps_repo: AppsRepo,
+        sites_repo: SitesRepo,
+        routines_repo: RoutinesRepo,
+        history_repo: HistoryRepo,
+        registry: FunctionRegistry,
+        confirmation_gate: ConfirmationGate,
+        interpreter: CommandInterpreter | None = None,
+        audio_capture: AudioCaptureBackend | None = None,
+        stt_engine: SpeechToTextEngine | None = None,
+        tts_engine: TextToSpeechEngine | None = None,
+        context_window: ContextWindow | None = None,
+        state_listener: Callable[[AssistantState], None] | None = None,
+        silent_mode: bool = False,
+        action_deps: ActionDependencies | None = None,
+    ) -> None:
+        self._base_config = config.model_copy(deep=True)
+        self.db = db
+        self.settings_repo = settings_repo
+        self.apps_repo = apps_repo
+        self.sites_repo = sites_repo
+        self.routines_repo = routines_repo
+        self.history_repo = history_repo
+        self.registry = registry
+        self.confirmation_gate = confirmation_gate
+        self._action_deps = action_deps
+
+        self.config = load_effective_config(self._base_config, self.settings_repo)
+        self.confirmation_gate.ttl_seconds = self.config.confirmation_ttl_seconds
+
+        self._custom_interpreter = interpreter is not None
+        self._custom_audio = audio_capture is not None
+        self._custom_stt = stt_engine is not None
+        self._custom_tts = tts_engine is not None
+
+        self.interpreter: CommandInterpreter = interpreter or OllamaInterpreter(
+            base_url=self.config.ollama_base_url,
+            model=self.config.ollama_model,
+            timeout_s=self.config.ollama_timeout_s,
+        )
+        if audio_capture is not None:
+            self.audio_capture: AudioCaptureBackend | None = audio_capture
+        else:
+            try:
+                self.audio_capture = create_audio_capture(self.config)
+            except AudioCaptureError:
+                self.audio_capture = None
+
+        self.stt_engine: SpeechToTextEngine = stt_engine or create_stt_engine(self.config)
+        self.tts_engine: TextToSpeechEngine = tts_engine or create_tts_engine(self.config)
+        self.context_window: ContextWindow = context_window or ContextWindow(
+            max_turns=self.config.context_window_turns
+        )
+
+        self._state_listener = state_listener
+        self._state: AssistantState = AssistantState.IDLE
+        self.silent_mode: bool = bool(silent_mode)
+        self._pending_clarification: PendingClarification | None = None
+        self._pending_exec_meta: dict[str, _PendingExecMeta] = {}
+
+    @property
+    def state(self) -> AssistantState:
+        return self._state
+
+    @property
+    def pending_clarification(self) -> PendingClarification | None:
+        return self._pending_clarification
+
+    def set_state_listener(self, listener: Callable[[AssistantState], None] | None) -> None:
+        self._state_listener = listener
+
+    def _set_state(self, new_state: AssistantState) -> None:
+        self._state = new_state
+        if self._state_listener is not None:
+            try:
+                self._state_listener(new_state)
+            except Exception as exc:
+                logger.warning("Erro no state_listener (%s): %s", new_state.value, exc)
+
+    def set_silent_mode(self, enabled: bool) -> bool:
+        self.silent_mode = bool(enabled)
+        return self.silent_mode
+
+    def toggle_silent_mode(self) -> bool:
+        self.silent_mode = not self.silent_mode
+        return self.silent_mode
+
+    def reload_settings(self) -> PandaConfig:
+        """Reload dynamic settings from SQLite and update runtime adapters."""
+        old_config = self.config
+        new_config = load_effective_config(self._base_config, self.settings_repo)
+        self.config = new_config
+        if self._action_deps is not None:
+            self._action_deps.config = new_config
+        self.confirmation_gate.ttl_seconds = new_config.confirmation_ttl_seconds
+        self.context_window.resize(new_config.context_window_turns)
+
+        if isinstance(self.interpreter, OllamaInterpreter):
+            self.interpreter.base_url = new_config.ollama_base_url.rstrip("/")
+            self.interpreter.model = new_config.ollama_model
+            self.interpreter.timeout_s = new_config.ollama_timeout_s
+
+        if isinstance(self.stt_engine, FasterWhisperSTT):
+            model_changed = (
+                self.stt_engine.model_size != new_config.whisper_model
+                or self.stt_engine.device != new_config.whisper_device
+                or self.stt_engine.compute_type != new_config.whisper_compute_type
+            )
+            self.stt_engine.model_size = new_config.whisper_model
+            self.stt_engine.device = new_config.whisper_device
+            self.stt_engine.compute_type = new_config.whisper_compute_type
+            self.stt_engine.language = new_config.whisper_language
+            if model_changed:
+                self.stt_engine._model = None
+
+        tts_changed = (
+            new_config.tts_backend != old_config.tts_backend
+            or new_config.piper_executable != old_config.piper_executable
+            or new_config.piper_voice_model != old_config.piper_voice_model
+        )
+        if not self._custom_tts or tts_changed:
+            self.tts_engine = create_tts_engine(new_config)
+            self._custom_tts = False
+
+        if not self._custom_audio:
+            try:
+                self.audio_capture = create_audio_capture(new_config)
+            except AudioCaptureError:
+                pass
+
+        return new_config
+
+    def _speak_safely(self, text: str, *, speak: bool) -> None:
+        if not speak or self.silent_mode or not text.strip():
+            return
+        try:
+            self.tts_engine.speak(text)
+        except Exception as exc:
+            logger.warning("Falha não-fatal ao reproduzir TTS: %s", exc)
+
+    def _build_interpretation_context(
+        self,
+        user_text: str,
+        clarification_history: list[str] | None = None,
+    ) -> InterpretationContext:
+        preferences = self.settings_repo.get_preferences()
+
+        available_apps: list[str] = []
+        for app in self.apps_repo.list_all():
+            if app.aliases:
+                available_apps.append(f"{app.name} (apelidos: {', '.join(app.aliases)})")
+            else:
+                available_apps.append(app.name)
+
+        available_sites: list[str] = []
+        for site in self.sites_repo.list_all():
+            if site.aliases:
+                available_sites.append(f"{site.name} (apelidos: {', '.join(site.aliases)})")
+            else:
+                available_sites.append(site.name)
+
+        available_routines: list[str] = []
+        for routine in self.routines_repo.list_all(enabled_only=True):
+            if routine.trigger_phrases:
+                available_routines.append(
+                    f"{routine.name} (gatilhos: {', '.join(routine.trigger_phrases)})"
+                )
+            else:
+                available_routines.append(routine.name)
+
+        return InterpretationContext(
+            user_text=user_text,
+            recent_turns=self.context_window.get_recent_turns(),
+            preferences=preferences,
+            available_apps=available_apps,
+            available_sites=available_sites,
+            available_routines=available_routines,
+            recent_entities=self.context_window.get_entities(),
+            clarification_history=list(clarification_history or []),
+        )
+
+    def process_voice_once(self, speak: bool = True) -> PipelineResult:
+        """Capture one spoken utterance, transcribe it, and run the text pipeline."""
+        started_at = time.monotonic()
+
+        if self.audio_capture is None:
+            try:
+                self.audio_capture = create_audio_capture(self.config)
+            except AudioCaptureError as exc:
+                msg = f"Captura de áudio indisponível: {exc}"
+                history_id = self.history_repo.record(
+                    CommandHistoryEntry(
+                        source="voice",
+                        raw_input="",
+                        status="execution_error",
+                        assistant_response=msg,
+                        error_message=str(exc),
+                        duration_ms=int((time.monotonic() - started_at) * 1000),
+                    )
+                )
+                self._set_state(AssistantState.IDLE)
+                return PipelineResult(
+                    state=AssistantState.IDLE,
+                    status="execution_error",
+                    message=msg,
+                    error_message=str(exc),
+                    history_id=history_id,
+                )
+
+        self._set_state(AssistantState.LISTENING)
+        try:
+            audio = self.audio_capture.capture_utterance(
+                max_seconds=self.config.audio_max_seconds,
+                silence_timeout_s=self.config.audio_silence_timeout_s,
+            )
+        except Exception as exc:
+            msg = f"Falha ao capturar áudio do microfone: {exc}"
+            history_id = self.history_repo.record(
+                CommandHistoryEntry(
+                    source="voice",
+                    raw_input="",
+                    status="execution_error",
+                    assistant_response=msg,
+                    error_message=str(exc),
+                    duration_ms=int((time.monotonic() - started_at) * 1000),
+                )
+            )
+            self._set_state(AssistantState.RESPONDING)
+            self._speak_safely(msg, speak=speak)
+            self._set_state(AssistantState.IDLE)
+            return PipelineResult(
+                state=AssistantState.IDLE,
+                status="execution_error",
+                message=msg,
+                error_message=str(exc),
+                history_id=history_id,
+            )
+
+        self._set_state(AssistantState.TRANSCRIBING)
+        try:
+            transcription = self.stt_engine.transcribe(audio)
+        except STTUnavailableError as exc:
+            msg = f"Reconhecimento de fala indisponível: {exc}"
+            history_id = self.history_repo.record(
+                CommandHistoryEntry(
+                    source="voice",
+                    raw_input="",
+                    status="execution_error",
+                    assistant_response=msg,
+                    error_message=str(exc),
+                    duration_ms=int((time.monotonic() - started_at) * 1000),
+                )
+            )
+            self._set_state(AssistantState.RESPONDING)
+            self._speak_safely(msg, speak=speak)
+            self._set_state(AssistantState.IDLE)
+            return PipelineResult(
+                state=AssistantState.IDLE,
+                status="execution_error",
+                message=msg,
+                error_message=str(exc),
+                history_id=history_id,
+            )
+        except Exception as exc:
+            msg = f"Erro ao transcrever áudio: {exc}"
+            history_id = self.history_repo.record(
+                CommandHistoryEntry(
+                    source="voice",
+                    raw_input="",
+                    status="execution_error",
+                    assistant_response=msg,
+                    error_message=str(exc),
+                    duration_ms=int((time.monotonic() - started_at) * 1000),
+                )
+            )
+            self._set_state(AssistantState.RESPONDING)
+            self._speak_safely(msg, speak=speak)
+            self._set_state(AssistantState.IDLE)
+            return PipelineResult(
+                state=AssistantState.IDLE,
+                status="execution_error",
+                message=msg,
+                error_message=str(exc),
+                history_id=history_id,
+            )
+
+        transcript = transcription.text.strip()
+        if not transcript:
+            msg = "Não consegui entender ou ouvir nenhum comando. Pode repetir?"
+            history_id = self.history_repo.record(
+                CommandHistoryEntry(
+                    source="voice",
+                    raw_input="",
+                    transcript="",
+                    status="reply",
+                    assistant_response=msg,
+                    duration_ms=int((time.monotonic() - started_at) * 1000),
+                )
+            )
+            self._set_state(AssistantState.RESPONDING)
+            self._speak_safely(msg, speak=speak)
+            self._set_state(AssistantState.IDLE)
+            return PipelineResult(
+                state=AssistantState.IDLE,
+                status="reply",
+                transcript="",
+                message=msg,
+                history_id=history_id,
+            )
+
+        return self._process_text_internal(
+            text=transcript,
+            source="voice",
+            speak=speak,
+            transcript=transcript,
+            started_at=started_at,
+        )
+
+    def process_text(
+        self,
+        text: str,
+        source: str = "text",
+        speak: bool = True,
+    ) -> PipelineResult:
+        """Process a user command or reply in text."""
+        return self._process_text_internal(
+            text=text,
+            source=source,
+            speak=speak,
+            transcript=text if source == "voice" else None,
+            started_at=time.monotonic(),
+        )
+
+    def _process_text_internal(
+        self,
+        *,
+        text: str,
+        source: str,
+        speak: bool,
+        transcript: str | None,
+        started_at: float,
+    ) -> PipelineResult:
+        cleaned = text.strip()
+        if not cleaned:
+            msg = "Por favor, informe um comando."
+            self._set_state(AssistantState.IDLE)
+            return PipelineResult(
+                state=AssistantState.IDLE,
+                status="validation_error",
+                transcript=transcript,
+                message=msg,
+                error_message=msg,
+            )
+
+        # 1. Handle expired confirmation if any
+        expired = self.confirmation_gate.pop_expired()
+        if expired is not None:
+            self._pending_exec_meta.pop(expired.token, None)
+            if expired.history_id is not None:
+                self.history_repo.update_status(
+                    expired.history_id,
+                    status="cancelled",
+                    confirmation_state="expired",
+                    error_message="Confirmação expirada pelo tempo limite.",
+                )
+            if (
+                self.confirmation_gate.is_affirmative_ptbr(cleaned)
+                or self.confirmation_gate.is_negative_ptbr(cleaned)
+            ):
+                msg = (
+                    f"A confirmação para '{expired.action_name}' expirou. "
+                    "Repita o comando se ainda desejar executá-lo."
+                )
+                self._set_state(AssistantState.RESPONDING)
+                self._speak_safely(msg, speak=speak)
+                self._set_state(AssistantState.IDLE)
+                return PipelineResult(
+                    state=AssistantState.IDLE,
+                    status="cancelled",
+                    transcript=transcript,
+                    message=msg,
+                    history_id=expired.history_id,
+                )
+
+        # 2. Handle active pending confirmation
+        active_pending = self.confirmation_gate.get_active()
+        if active_pending is not None:
+            if self.confirmation_gate.is_affirmative_ptbr(cleaned):
+                return self.confirm_pending(active_pending.token, approved=True, speak=speak)
+            if self.confirmation_gate.is_negative_ptbr(cleaned):
+                return self.confirm_pending(active_pending.token, approved=False, speak=speak)
+
+            # New explicit command supersedes the pending confirmation safely
+            self.confirmation_gate.clear()
+            self._pending_exec_meta.pop(active_pending.token, None)
+            if active_pending.history_id is not None:
+                self.history_repo.update_status(
+                    active_pending.history_id,
+                    status="cancelled",
+                    confirmation_state="rejected",
+                    error_message="Confirmação substituída por novo comando do usuário.",
+                )
+
+        # 3. Handle pending clarification
+        clarification_notes: list[str] = []
+        raw_input_for_history = cleaned
+        interpret_text = cleaned
+        effective_source = source
+
+        if self._pending_clarification is not None:
+            pending_clar = self._pending_clarification
+            self._pending_clarification = None
+            clarification_notes.append(f"Comando original: {pending_clar.original_text}")
+            clarification_notes.append(
+                f"Pergunta: {pending_clar.question} | Resposta do usuário: {cleaned}"
+            )
+            interpret_text = (
+                f"{pending_clar.original_text}\n"
+                f"Pergunta: {pending_clar.question} | Resposta do usuário: {cleaned}"
+            )
+            raw_input_for_history = f"{pending_clar.original_text} -> {cleaned}"
+            effective_source = pending_clar.source or source
+
+        # 4. Interpret with AI
+        self._set_state(AssistantState.INTERPRETING)
+        ctx = self._build_interpretation_context(
+            interpret_text,
+            clarification_history=clarification_notes,
+        )
+        tools = self.registry.export_ollama_tools()
+
+        try:
+            interpretation = self.interpreter.interpret(ctx, tools)
+        except Exception as exc:
+            interpretation = InterpretationError(
+                code="interpreter_exception",
+                message=f"Erro inesperado na interpretação do comando: {exc}",
+            )
+
+        # 5. Branch on interpretation outcome
+        if isinstance(interpretation, InterpretationError):
+            history_id = self.history_repo.record(
+                CommandHistoryEntry(
+                    source=effective_source,
+                    raw_input=raw_input_for_history,
+                    transcript=transcript,
+                    status="ai_error",
+                    assistant_response=interpretation.message,
+                    error_message=f"{interpretation.code}: {interpretation.message}",
+                    duration_ms=int((time.monotonic() - started_at) * 1000),
+                )
+            )
+            self._set_state(AssistantState.RESPONDING)
+            self._speak_safely(interpretation.message, speak=speak)
+            self._set_state(AssistantState.IDLE)
+            return PipelineResult(
+                state=AssistantState.IDLE,
+                status="ai_error",
+                transcript=transcript,
+                message=interpretation.message,
+                error_message=interpretation.message,
+                history_id=history_id,
+            )
+
+        if isinstance(interpretation, DirectReply):
+            self.context_window.add_turn(
+                user_text=raw_input_for_history,
+                assistant_message=interpretation.message,
+            )
+            history_id = self.history_repo.record(
+                CommandHistoryEntry(
+                    source=effective_source,
+                    raw_input=raw_input_for_history,
+                    transcript=transcript,
+                    status="reply",
+                    assistant_response=interpretation.message,
+                    duration_ms=int((time.monotonic() - started_at) * 1000),
+                )
+            )
+            self._set_state(AssistantState.RESPONDING)
+            self._speak_safely(interpretation.message, speak=speak)
+            self._set_state(AssistantState.IDLE)
+            return PipelineResult(
+                state=AssistantState.IDLE,
+                status="reply",
+                transcript=transcript,
+                message=interpretation.message,
+                history_id=history_id,
+            )
+
+        if isinstance(interpretation, ClarificationRequired):
+            history_id = self.history_repo.record(
+                CommandHistoryEntry(
+                    source=effective_source,
+                    raw_input=raw_input_for_history,
+                    transcript=transcript,
+                    status="awaiting_clarification",
+                    assistant_response=interpretation.question,
+                    duration_ms=int((time.monotonic() - started_at) * 1000),
+                )
+            )
+            self._pending_clarification = PendingClarification(
+                original_text=raw_input_for_history,
+                question=interpretation.question,
+                options=list(interpretation.options),
+                missing_slots=list(interpretation.missing_slots),
+                source=effective_source,
+                history_id=history_id,
+            )
+            self._set_state(AssistantState.AWAITING_CLARIFICATION)
+            self._speak_safely(interpretation.question, speak=speak)
+            return PipelineResult(
+                state=AssistantState.AWAITING_CLARIFICATION,
+                status="awaiting_clarification",
+                transcript=transcript,
+                message=interpretation.question,
+                clarification_question=interpretation.question,
+                clarification_options=list(interpretation.options),
+                history_id=history_id,
+            )
+
+        # ExecuteActions
+        if isinstance(interpretation, ExecuteActions):
+            if not interpretation.calls:
+                msg = interpretation.assistant_message or "Nenhuma ação selecionada."
+                history_id = self.history_repo.record(
+                    CommandHistoryEntry(
+                        source=effective_source,
+                        raw_input=raw_input_for_history,
+                        transcript=transcript,
+                        status="validation_error",
+                        assistant_response=msg,
+                        error_message="Lista de chamadas vazia.",
+                        duration_ms=int((time.monotonic() - started_at) * 1000),
+                    )
+                )
+                self._set_state(AssistantState.IDLE)
+                return PipelineResult(
+                    state=AssistantState.IDLE,
+                    status="validation_error",
+                    transcript=transcript,
+                    message=msg,
+                    error_message="Lista de chamadas vazia.",
+                    history_id=history_id,
+                )
+
+            try:
+                validated_queue = self._validate_calls(interpretation.calls)
+            except (ActionNotFoundError, ActionValidationError) as exc:
+                msg = f"Não foi possível validar o comando: {exc}"
+                history_id = self.history_repo.record(
+                    CommandHistoryEntry(
+                        source=effective_source,
+                        raw_input=raw_input_for_history,
+                        transcript=transcript,
+                        actions=[c.model_dump() for c in interpretation.calls],
+                        status="validation_error",
+                        assistant_response=msg,
+                        error_message=str(exc),
+                        duration_ms=int((time.monotonic() - started_at) * 1000),
+                    )
+                )
+                self._set_state(AssistantState.RESPONDING)
+                self._speak_safely(msg, speak=speak)
+                self._set_state(AssistantState.IDLE)
+                return PipelineResult(
+                    state=AssistantState.IDLE,
+                    status="validation_error",
+                    transcript=transcript,
+                    message=msg,
+                    error_message=str(exc),
+                    history_id=history_id,
+                )
+
+            return self._execute_queue(
+                queue=validated_queue,
+                raw_input=raw_input_for_history,
+                transcript=transcript,
+                source=effective_source,
+                speak=speak,
+                started_at=started_at,
+            )
+
+        # Defensive fallback
+        msg = "Resultado de interpretação desconhecido."
+        self._set_state(AssistantState.IDLE)
+        return PipelineResult(
+            state=AssistantState.IDLE,
+            status="ai_error",
+            transcript=transcript,
+            message=msg,
+            error_message=msg,
+        )
+
+    def confirm_pending(
+        self,
+        token: str,
+        approved: bool,
+        speak: bool = True,
+    ) -> PipelineResult:
+        """Approve or reject a pending confirmation identified by `token`."""
+        expired = self.confirmation_gate.pop_expired()
+        if expired is not None:
+            self._pending_exec_meta.pop(expired.token, None)
+            expired_msg = f"A confirmação para '{expired.action_name}' expirou."
+            if expired.history_id is not None:
+                self.history_repo.update_status(
+                    expired.history_id,
+                    status="cancelled",
+                    confirmation_state="expired",
+                    assistant_response=expired_msg,
+                    error_message=expired_msg,
+                )
+            if expired.token == token:
+                self._set_state(AssistantState.RESPONDING)
+                self._speak_safely(expired_msg, speak=speak)
+                self._set_state(AssistantState.IDLE)
+                return PipelineResult(
+                    state=AssistantState.IDLE,
+                    status="cancelled",
+                    message=expired_msg,
+                    error_message=expired_msg,
+                    history_id=expired.history_id,
+                )
+
+        pending = self.confirmation_gate.resolve(token, approved)
+        if pending is None:
+            msg = "Nenhuma confirmação pendente encontrada ou token inválido/expirado."
+            self._set_state(AssistantState.IDLE)
+            return PipelineResult(
+                state=AssistantState.IDLE,
+                status="cancelled",
+                message=msg,
+                error_message=msg,
+            )
+
+        meta = self._pending_exec_meta.pop(pending.token, None)
+        if meta is not None:
+            (
+                executed_actions,
+                messages,
+                action_records,
+                started_at,
+                transcript,
+                partial_errors,
+                step_count,
+            ) = meta
+        else:
+            (
+                executed_actions,
+                messages,
+                action_records,
+                started_at,
+                transcript,
+                partial_errors,
+                step_count,
+            ) = ([], [], [], time.monotonic(), None, [], 0)
+
+        if not approved:
+            msg = f"Ação '{pending.action_name}' cancelada."
+            if pending.history_id is not None:
+                self.history_repo.update_status(
+                    pending.history_id,
+                    status="cancelled",
+                    confirmation_state="rejected",
+                    assistant_response=msg,
+                    duration_ms=int((time.monotonic() - started_at) * 1000),
+                )
+            else:
+                pending.history_id = self.history_repo.record(
+                    CommandHistoryEntry(
+                        source=pending.source,
+                        raw_input=pending.raw_input,
+                        transcript=transcript,
+                        actions=[{"name": pending.action_name, "arguments": pending.arguments}],
+                        status="cancelled",
+                        confirmation_state="rejected",
+                        assistant_response=msg,
+                        duration_ms=int((time.monotonic() - started_at) * 1000),
+                    )
+                )
+            self._set_state(AssistantState.RESPONDING)
+            self._speak_safely(msg, speak=speak)
+            self._set_state(AssistantState.IDLE)
+            return PipelineResult(
+                state=AssistantState.IDLE,
+                status="cancelled",
+                transcript=transcript,
+                message=msg,
+                history_id=pending.history_id,
+                actions_executed=executed_actions,
+            )
+
+        # Approved: re-validate current call + remaining_calls and execute queue
+        calls_to_run = [
+            ToolCall(name=pending.action_name, arguments=pending.arguments),
+            *pending.remaining_calls,
+        ]
+        try:
+            validated_queue = self._validate_calls(calls_to_run)
+        except (ActionNotFoundError, ActionValidationError) as exc:
+            msg = f"Falha ao revalidar ação confirmada: {exc}"
+            if pending.history_id is not None:
+                self.history_repo.update_status(
+                    pending.history_id,
+                    status="validation_error",
+                    confirmation_state="approved",
+                    assistant_response=msg,
+                    error_message=str(exc),
+                )
+            self._set_state(AssistantState.IDLE)
+            return PipelineResult(
+                state=AssistantState.IDLE,
+                status="validation_error",
+                transcript=transcript,
+                message=msg,
+                error_message=str(exc),
+                history_id=pending.history_id,
+                actions_executed=executed_actions,
+            )
+
+        return self._execute_queue(
+            queue=validated_queue,
+            raw_input=pending.raw_input,
+            transcript=transcript,
+            source=pending.source,
+            speak=speak,
+            started_at=started_at,
+            skip_first_confirmation=True,
+            history_id=pending.history_id,
+            confirmation_state="approved",
+            executed_actions=executed_actions,
+            messages=messages,
+            action_records=action_records,
+            partial_errors=partial_errors,
+            step_count=step_count,
+        )
+
+    def cancel_pending(self) -> None:
+        """Cancel any pending confirmation or clarification and return to IDLE."""
+        active = self.confirmation_gate.get_active()
+        if active is not None:
+            self._pending_exec_meta.pop(active.token, None)
+            if active.history_id is not None:
+                self.history_repo.update_status(
+                    active.history_id,
+                    status="cancelled",
+                    confirmation_state="rejected",
+                    assistant_response="Ação cancelada pelo usuário.",
+                )
+        self.confirmation_gate.clear()
+
+        if self._pending_clarification is not None:
+            if self._pending_clarification.history_id is not None:
+                self.history_repo.update_status(
+                    self._pending_clarification.history_id,
+                    status="cancelled",
+                    assistant_response="Esclarecimento cancelado pelo usuário.",
+                )
+            self._pending_clarification = None
+
+        self._set_state(AssistantState.IDLE)
+
+    def _validate_calls(
+        self,
+        calls: list[ToolCall],
+    ) -> deque[tuple[ActionSpec, BaseModel, ToolCall]]:
+        queue: deque[tuple[ActionSpec, BaseModel, ToolCall]] = deque()
+        for call in calls:
+            spec, validated_args = self.registry.validate_call(call.name, call.arguments)
+            queue.append((spec, validated_args, call))
+        return queue
+
+    @staticmethod
+    def _format_confirmation_prompt(spec: ActionSpec, validated_args: BaseModel) -> str:
+        args_dict = validated_args.model_dump()
+        summary_items = [
+            f"{k}={v!r}"
+            for k, v in args_dict.items()
+            if v is not None and v != "" and v != []
+        ]
+        args_hint = f" ({', '.join(summary_items)})" if summary_items else ""
+        return (
+            f"Você confirma a execução da ação '{spec.name}'{args_hint}? "
+            "Responda 'sim' para confirmar ou 'não' para cancelar."
+        )
+
+    def _execute_queue(
+        self,
+        *,
+        queue: deque[tuple[ActionSpec, BaseModel, ToolCall]],
+        raw_input: str,
+        transcript: str | None,
+        source: str,
+        speak: bool,
+        started_at: float,
+        skip_first_confirmation: bool = False,
+        history_id: int | None = None,
+        confirmation_state: str = "none",
+        executed_actions: list[str] | None = None,
+        messages: list[str] | None = None,
+        action_records: list[dict[str, Any]] | None = None,
+        partial_errors: list[str] | None = None,
+        step_count: int = 0,
+    ) -> PipelineResult:
+        exec_actions = list(executed_actions or [])
+        collected_msgs = list(messages or [])
+        records = list(action_records or [])
+        errors = list(partial_errors or [])
+        accumulated_entities: dict[str, Any] = {}
+
+        while queue:
+            spec, validated_args, tool_call = queue[0]
+
+            needs_confirm = (
+                not skip_first_confirmation
+                and self.registry.needs_confirmation(spec, validated_args)
+            )
+            if spec.name == "close_app" and not self.config.confirm_close_app:
+                needs_confirm = False
+
+            if needs_confirm:
+                prompt = self._format_confirmation_prompt(spec, validated_args)
+                remaining = [tc for (_s, _a, tc) in list(queue)[1:]]
+                pending_actions_log = [
+                    *records,
+                    {"name": spec.name, "arguments": tool_call.arguments, "pending": True},
+                ]
+
+                if history_id is None:
+                    history_id = self.history_repo.record(
+                        CommandHistoryEntry(
+                            source=source,
+                            raw_input=raw_input,
+                            transcript=transcript,
+                            actions=pending_actions_log,
+                            status="awaiting_confirmation",
+                            confirmation_state="pending",
+                            assistant_response=prompt,
+                            duration_ms=int((time.monotonic() - started_at) * 1000),
+                        )
+                    )
+                else:
+                    self.history_repo.update_status(
+                        history_id,
+                        status="awaiting_confirmation",
+                        confirmation_state="pending",
+                        assistant_response=prompt,
+                        actions=pending_actions_log,
+                    )
+
+                pending: PendingConfirmation = self.confirmation_gate.create(
+                    action_name=spec.name,
+                    arguments=tool_call.arguments,
+                    prompt=prompt,
+                    safety_level=spec.safety_level,
+                    remaining_calls=remaining,
+                    source=source,
+                    raw_input=raw_input,
+                    history_id=history_id,
+                )
+                self._pending_exec_meta[pending.token] = (
+                    exec_actions,
+                    collected_msgs,
+                    records,
+                    started_at,
+                    transcript,
+                    errors,
+                    step_count,
+                )
+                self._set_state(AssistantState.AWAITING_CONFIRMATION)
+                self._speak_safely(prompt, speak=speak)
+                return PipelineResult(
+                    state=AssistantState.AWAITING_CONFIRMATION,
+                    status="awaiting_confirmation",
+                    transcript=transcript,
+                    message=prompt,
+                    confirmation_token=pending.token,
+                    confirmation_prompt=prompt,
+                    history_id=history_id,
+                    actions_executed=exec_actions,
+                )
+
+            if step_count >= self.MAX_EXECUTION_STEPS:
+                err_msg = (
+                    f"Limite máximo de {self.MAX_EXECUTION_STEPS} passos de execução atingido; "
+                    "execução interrompida para evitar ciclo infinito."
+                )
+                records.append(
+                    {
+                        "name": spec.name,
+                        "arguments": tool_call.arguments,
+                        "success": False,
+                        "error_code": "max_steps_exceeded",
+                        "message": err_msg,
+                    }
+                )
+                history_id = self._save_terminal_history(
+                    history_id=history_id,
+                    source=source,
+                    raw_input=raw_input,
+                    transcript=transcript,
+                    actions=records,
+                    status="execution_error",
+                    confirmation_state=confirmation_state,
+                    assistant_response=err_msg,
+                    error_message=err_msg,
+                    started_at=started_at,
+                )
+                self._set_state(AssistantState.RESPONDING)
+                self._speak_safely(err_msg, speak=speak)
+                self._set_state(AssistantState.IDLE)
+                return PipelineResult(
+                    state=AssistantState.IDLE,
+                    status="execution_error",
+                    transcript=transcript,
+                    message=err_msg,
+                    error_message=err_msg,
+                    history_id=history_id,
+                    actions_executed=exec_actions,
+                )
+
+            skip_first_confirmation = False
+            spec, validated_args, tool_call = queue.popleft()
+            step_count += 1
+            self._set_state(AssistantState.EXECUTING)
+
+            try:
+                action_result = spec.handler(validated_args)
+            except Exception as exc:
+                err_msg = f"Erro ao executar '{spec.name}': {exc}"
+                records.append(
+                    {
+                        "name": spec.name,
+                        "arguments": tool_call.arguments,
+                        "success": False,
+                        "error": str(exc),
+                    }
+                )
+                if tool_call.continue_on_error:
+                    errors.append(err_msg)
+                    collected_msgs.append(err_msg)
+                    continue
+
+                history_id = self._save_terminal_history(
+                    history_id=history_id,
+                    source=source,
+                    raw_input=raw_input,
+                    transcript=transcript,
+                    actions=records,
+                    status="execution_error",
+                    confirmation_state=confirmation_state,
+                    assistant_response=err_msg,
+                    error_message=str(exc),
+                    started_at=started_at,
+                )
+                self._set_state(AssistantState.RESPONDING)
+                self._speak_safely(err_msg, speak=speak)
+                self._set_state(AssistantState.IDLE)
+                return PipelineResult(
+                    state=AssistantState.IDLE,
+                    status="execution_error",
+                    transcript=transcript,
+                    message=err_msg,
+                    error_message=str(exc),
+                    history_id=history_id,
+                    actions_executed=exec_actions,
+                )
+
+            if not action_result.success:
+                err_detail = (
+                    action_result.message
+                    or action_result.error_code
+                    or f"Falha ao executar '{spec.name}'."
+                )
+                records.append(
+                    {
+                        "name": spec.name,
+                        "arguments": tool_call.arguments,
+                        "success": False,
+                        "error_code": action_result.error_code,
+                        "message": action_result.message,
+                    }
+                )
+                if tool_call.continue_on_error:
+                    errors.append(err_detail)
+                    if action_result.message:
+                        collected_msgs.append(action_result.message)
+                    continue
+
+                history_id = self._save_terminal_history(
+                    history_id=history_id,
+                    source=source,
+                    raw_input=raw_input,
+                    transcript=transcript,
+                    actions=records,
+                    status="execution_error",
+                    confirmation_state=confirmation_state,
+                    assistant_response=action_result.message,
+                    error_message=action_result.error_code or action_result.message,
+                    started_at=started_at,
+                )
+                self._set_state(AssistantState.RESPONDING)
+                self._speak_safely(action_result.message, speak=speak)
+                self._set_state(AssistantState.IDLE)
+                return PipelineResult(
+                    state=AssistantState.IDLE,
+                    status="execution_error",
+                    transcript=transcript,
+                    message=action_result.message,
+                    error_message=action_result.error_code or action_result.message,
+                    history_id=history_id,
+                    actions_executed=exec_actions,
+                )
+
+            # Action succeeded
+            exec_actions.append(spec.name)
+            records.append(
+                {
+                    "name": spec.name,
+                    "arguments": tool_call.arguments,
+                    "success": True,
+                    "data": action_result.data,
+                }
+            )
+            if action_result.message:
+                collected_msgs.append(action_result.message)
+
+            if action_result.context_updates:
+                self.context_window.update_entities(action_result.context_updates)
+                accumulated_entities.update(action_result.context_updates)
+
+            if action_result.follow_up_calls:
+                try:
+                    follow_ups = self._validate_calls(action_result.follow_up_calls)
+                except (ActionNotFoundError, ActionValidationError) as exc:
+                    err_msg = f"Erro ao validar passos seguintes de '{spec.name}': {exc}"
+                    history_id = self._save_terminal_history(
+                        history_id=history_id,
+                        source=source,
+                        raw_input=raw_input,
+                        transcript=transcript,
+                        actions=records,
+                        status="validation_error",
+                        confirmation_state=confirmation_state,
+                        assistant_response=err_msg,
+                        error_message=str(exc),
+                        started_at=started_at,
+                    )
+                    self._set_state(AssistantState.RESPONDING)
+                    self._speak_safely(err_msg, speak=speak)
+                    self._set_state(AssistantState.IDLE)
+                    return PipelineResult(
+                        state=AssistantState.IDLE,
+                        status="validation_error",
+                        transcript=transcript,
+                        message=err_msg,
+                        error_message=str(exc),
+                        history_id=history_id,
+                        actions_executed=exec_actions,
+                    )
+                queue.extendleft(reversed(follow_ups))
+
+        final_message = " ".join(m for m in collected_msgs if m).strip()
+
+        if errors:
+            combined_error = "; ".join(errors)
+            if not final_message:
+                final_message = f"Execução concluída com falhas parciais: {combined_error}"
+            if exec_actions or accumulated_entities:
+                self.context_window.add_turn(
+                    user_text=raw_input,
+                    assistant_message=final_message,
+                    actions_executed=exec_actions,
+                    entities=accumulated_entities,
+                )
+            history_id = self._save_terminal_history(
+                history_id=history_id,
+                source=source,
+                raw_input=raw_input,
+                transcript=transcript,
+                actions=records,
+                status="execution_error",
+                confirmation_state=confirmation_state,
+                assistant_response=final_message,
+                error_message=combined_error,
+                started_at=started_at,
+            )
+            self._set_state(AssistantState.RESPONDING)
+            self._speak_safely(final_message, speak=speak)
+            self._set_state(AssistantState.IDLE)
+            return PipelineResult(
+                state=AssistantState.IDLE,
+                status="execution_error",
+                transcript=transcript,
+                message=final_message,
+                error_message=combined_error,
+                history_id=history_id,
+                actions_executed=exec_actions,
+            )
+
+        if not final_message:
+            final_message = "Comando executado com sucesso."
+
+        self.context_window.add_turn(
+            user_text=raw_input,
+            assistant_message=final_message,
+            actions_executed=exec_actions,
+            entities=accumulated_entities,
+        )
+        history_id = self._save_terminal_history(
+            history_id=history_id,
+            source=source,
+            raw_input=raw_input,
+            transcript=transcript,
+            actions=records,
+            status="success",
+            confirmation_state=confirmation_state,
+            assistant_response=final_message,
+            error_message=None,
+            started_at=started_at,
+        )
+
+        self._set_state(AssistantState.RESPONDING)
+        self._speak_safely(final_message, speak=speak)
+        self._set_state(AssistantState.IDLE)
+
+        return PipelineResult(
+            state=AssistantState.IDLE,
+            status="success",
+            transcript=transcript,
+            message=final_message,
+            history_id=history_id,
+            actions_executed=exec_actions,
+        )
+
+    def _save_terminal_history(
+        self,
+        *,
+        history_id: int | None,
+        source: str,
+        raw_input: str,
+        transcript: str | None,
+        actions: list[dict[str, Any]],
+        status: str,
+        confirmation_state: str,
+        assistant_response: str,
+        error_message: str | None,
+        started_at: float,
+    ) -> int:
+        duration_ms = int((time.monotonic() - started_at) * 1000)
+        if history_id is not None:
+            self.history_repo.update_status(
+                history_id,
+                status=status,
+                confirmation_state=confirmation_state,
+                assistant_response=assistant_response,
+                error_message=error_message,
+                actions=actions,
+                duration_ms=duration_ms,
+            )
+            return history_id
+
+        return self.history_repo.record(
+            CommandHistoryEntry(
+                source=source,
+                raw_input=raw_input,
+                transcript=transcript,
+                actions=actions,
+                status=status,
+                confirmation_state=confirmation_state,
+                assistant_response=assistant_response,
+                error_message=error_message,
+                duration_ms=duration_ms,
+            )
+        )

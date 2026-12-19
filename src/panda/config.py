@@ -1,0 +1,220 @@
+"""Configuração central e recarga dinâmica do Panda."""
+
+from __future__ import annotations
+
+import logging
+import os
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+
+logger = logging.getLogger("panda.config")
+
+OVERRIDABLE_SETTING_KEYS: tuple[str, ...] = (
+    "ollama_base_url",
+    "ollama_model",
+    "ollama_timeout_s",
+    "whisper_model",
+    "whisper_device",
+    "whisper_compute_type",
+    "whisper_language",
+    "piper_executable",
+    "piper_voice_model",
+    "kokoro_model_path",
+    "kokoro_voices_path",
+    "kokoro_voice",
+    "kokoro_speed",
+    "tts_backend",
+    "floating_avatar_enabled",
+    "speech_bubbles_enabled",
+    "start_minimized_to_avatar",
+    "confirm_close_app",
+    "spotify_client_id",
+    "spotify_redirect_uri",
+    "audio_input_device",
+    "audio_sample_rate",
+    "audio_max_seconds",
+    "audio_silence_timeout_s",
+    "global_hotkey",
+    "mute_hotkey",
+    "wake_word_enabled",
+    "wake_words",
+    "wake_word_whisper_model",
+    "context_window_turns",
+    "confirmation_ttl_seconds",
+)
+
+
+def default_data_dir() -> Path:
+    """Resolve o diretório padrão de dados do usuário."""
+    env_dir = os.environ.get("PANDA_DATA_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app_data:
+        return Path(local_app_data) / "Panda"
+
+    return Path.home() / "AppData" / "Local" / "Panda"
+
+
+class PandaConfig(BaseModel):
+    """Configuração validada do assistente Panda."""
+
+    model_config = ConfigDict(validate_assignment=True)
+
+    data_dir: Path = Field(default_factory=default_data_dir)
+    db_path: Path = Field(default=None)  # type: ignore[assignment]
+
+    ollama_base_url: str = "http://127.0.0.1:11434"
+    ollama_model: str = "qwen2.5:7b"
+    ollama_timeout_s: float = Field(default=30.0, gt=0)
+
+    whisper_model: str = "small"
+    whisper_device: str = "cpu"
+    whisper_compute_type: str = "int8"
+    whisper_language: str = "pt"
+
+    piper_executable: Path | None = None
+    piper_voice_model: Path | None = None
+    kokoro_model_path: Path | None = None
+    kokoro_voices_path: Path | None = None
+    kokoro_voice: str = "pf_dora"
+    kokoro_speed: float = Field(default=1.0, ge=0.5, le=2.0)
+    tts_backend: Literal["auto", "kokoro", "piper", "sapi", "none"] = "auto"
+
+    floating_avatar_enabled: bool = True
+    speech_bubbles_enabled: bool = True
+    start_minimized_to_avatar: bool = False
+    confirm_close_app: bool = False
+
+    spotify_client_id: str = ""
+    spotify_redirect_uri: str = "http://127.0.0.1:8888/callback"
+
+    audio_input_device: int | str | None = None
+    audio_sample_rate: int = Field(default=16000, gt=0)
+    audio_max_seconds: float = Field(default=12.0, gt=0)
+    audio_silence_timeout_s: float = Field(default=1.5, gt=0)
+
+    global_hotkey: str = "Ctrl+Alt+Space"
+    mute_hotkey: str = "Ctrl+Alt+M"
+    wake_word_enabled: bool = False
+    wake_words: str = "panda, ei panda, ok panda"
+    wake_word_whisper_model: str = "tiny"
+    context_window_turns: int = Field(default=8, ge=1)
+    confirmation_ttl_seconds: int = Field(default=60, ge=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _populate_paths(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        updated = dict(data)
+        raw_data_dir = updated.get("data_dir")
+        resolved_data_dir = Path(raw_data_dir).expanduser() if raw_data_dir else default_data_dir()
+        updated["data_dir"] = resolved_data_dir
+
+        raw_db_path = updated.get("db_path")
+        if raw_db_path is None or raw_db_path == "":
+            updated["db_path"] = resolved_data_dir / "panda.db"
+        else:
+            updated["db_path"] = Path(raw_db_path).expanduser()
+        return updated
+
+    @field_validator(
+        "piper_executable",
+        "piper_voice_model",
+        "kokoro_model_path",
+        "kokoro_voices_path",
+        mode="before",
+    )
+    @classmethod
+    def _empty_str_to_none_path(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            stripped = value.strip()
+            return Path(stripped).expanduser() if stripped else None
+        return value
+
+    @field_validator("audio_input_device", mode="before")
+    @classmethod
+    def _empty_str_to_none_device(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("ollama_base_url")
+    @classmethod
+    def _normalize_ollama_url(cls, value: str) -> str:
+        cleaned = value.strip().rstrip("/")
+        if not (cleaned.startswith("http://") or cleaned.startswith("https://")):
+            raise ValueError("ollama_base_url deve iniciar com http:// ou https://")
+        return cleaned
+
+    @field_validator(
+        "ollama_model",
+        "whisper_model",
+        "whisper_device",
+        "whisper_compute_type",
+        "whisper_language",
+        "global_hotkey",
+        "mute_hotkey",
+        "wake_word_whisper_model",
+    )
+    @classmethod
+    def _non_empty_string(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Campo de configuração textual não pode ser vazio.")
+        return cleaned
+
+
+def load_effective_config(base_config: PandaConfig, settings_repo: Any) -> PandaConfig:
+    """Combina a configuração base com overrides persistidos em SettingsRepo de forma segura."""
+    if settings_repo is None:
+        return base_config.model_copy(deep=True)
+
+    try:
+        stored = settings_repo.get_all()
+    except Exception as exc:
+        logger.warning("Falha ao ler configurações persistidas: %s", exc)
+        return base_config.model_copy(deep=True)
+
+    if not isinstance(stored, dict):
+        return base_config.model_copy(deep=True)
+
+    base_data = base_config.model_dump()
+    candidate_data = dict(base_data)
+    nullable_keys = {"piper_executable", "piper_voice_model", "audio_input_device"}
+
+    for key in OVERRIDABLE_SETTING_KEYS:
+        if key not in stored:
+            continue
+        value = stored[key]
+        if value is None and key not in nullable_keys:
+            continue
+        candidate_data[key] = value
+
+    try:
+        return PandaConfig.model_validate(candidate_data)
+    except ValidationError as exc:
+        logger.warning("Configuração persistida contém valores inválidos; aplicando fallback por campo: %s", exc)
+
+    safe_data = dict(base_data)
+    for key in OVERRIDABLE_SETTING_KEYS:
+        if key not in stored:
+            continue
+        value = stored[key]
+        if value is None and key not in nullable_keys:
+            continue
+        probe = dict(safe_data)
+        probe[key] = value
+        try:
+            validated = PandaConfig.model_validate(probe)
+            safe_data[key] = getattr(validated, key)
+        except ValidationError:
+            logger.warning("Ignorando configuração persistida inválida para '%s': %r", key, value)
+
+    return PandaConfig.model_validate(safe_data)

@@ -1,0 +1,155 @@
+"""Built-in safe core actions (Milestone 1)."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict
+
+import panda
+from panda.registry.registry import FunctionRegistry
+from panda.registry.schema import ActionDependencies, ActionResult, SafetyLevel
+
+_PT_WEEKDAYS = (
+    "segunda-feira",
+    "terça-feira",
+    "quarta-feira",
+    "quinta-feira",
+    "sexta-feira",
+    "sábado",
+    "domingo",
+)
+
+_PT_MONTHS = (
+    "janeiro",
+    "fevereiro",
+    "março",
+    "abril",
+    "maio",
+    "junho",
+    "julho",
+    "agosto",
+    "setembro",
+    "outubro",
+    "novembro",
+    "dezembro",
+)
+
+
+class GetDateTimeArgs(BaseModel):
+    """Arguments for `get_datetime`."""
+
+    model_config = ConfigDict(extra="forbid")
+    include_seconds: bool = False
+
+
+class GetAssistantInfoArgs(BaseModel):
+    """Arguments for `get_assistant_info`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+def register_core_actions(registry: FunctionRegistry, deps: ActionDependencies) -> None:
+    """Register built-in safe core actions."""
+
+    def get_datetime(args: GetDateTimeArgs) -> ActionResult:
+        now = datetime.now()
+        weekday = _PT_WEEKDAYS[now.weekday()]
+        month = _PT_MONTHS[now.month - 1]
+        time_str = now.strftime("%H:%M:%S" if args.include_seconds else "%H:%M")
+        date_str = now.strftime("%Y-%m-%d")
+        message = (
+            f"Agora são {time_str} de {weekday}, {now.day} de {month} de {now.year}."
+        )
+        return ActionResult(
+            success=True,
+            message=message,
+            data={
+                "date": date_str,
+                "time": time_str,
+                "weekday": weekday,
+                "day": now.day,
+                "month": month,
+                "year": now.year,
+                "iso": now.isoformat(),
+            },
+        )
+
+    def get_assistant_info(_args: GetAssistantInfoArgs) -> ActionResult:
+        specs = _list_registered_specs(deps.registry)
+        action_count = len(specs)
+        action_names = [getattr(s, "name", str(s)) for s in specs]
+
+        stored_settings: dict[str, Any] = {}
+        try:
+            if hasattr(deps.settings_repo, "get_preferences"):
+                stored_settings = deps.settings_repo.get_preferences() or {}
+            elif hasattr(deps.settings_repo, "get_all"):
+                stored_settings = deps.settings_repo.get_all() or {}
+        except Exception:
+            stored_settings = {}
+
+        default_music = stored_settings.get("default_music_service", "spotify")
+        default_browser = stored_settings.get("default_browser", "system")
+        default_search = stored_settings.get("default_search_engine", "google")
+
+        version = getattr(panda, "__version__", "0.1.0")
+        message = (
+            f"Panda versão {version}. "
+            f"Há {action_count} ação(ões) registrada(s). "
+            f"Modelo IA: {deps.config.ollama_model}; "
+            f"música padrão: {default_music}; "
+            f"navegador padrão: {default_browser}; "
+            f"busca padrão: {default_search}."
+        )
+        return ActionResult(
+            success=True,
+            message=message,
+            data={
+                "version": version,
+                "registered_actions_count": action_count,
+                "registered_actions": action_names,
+                "ollama_model": deps.config.ollama_model,
+                "ollama_base_url": deps.config.ollama_base_url,
+                "whisper_model": deps.config.whisper_model,
+                "tts_backend": deps.config.tts_backend,
+                "defaults": {
+                    "default_music_service": default_music,
+                    "default_browser": default_browser,
+                    "default_search_engine": default_search,
+                },
+            },
+        )
+
+    registry.register(
+        name="get_datetime",
+        description="Retorna a data, hora atual e o dia da semana em português brasileiro.",
+        args_model=GetDateTimeArgs,
+        handler=get_datetime,
+        safety_level=SafetyLevel.SAFE,
+        requires_confirmation=False,
+        category="core",
+    )
+
+    registry.register(
+        name="get_assistant_info",
+        description="Retorna informações do assistente Panda: versão, quantidade de ações registradas e preferências configuradas.",
+        args_model=GetAssistantInfoArgs,
+        handler=get_assistant_info,
+        safety_level=SafetyLevel.SAFE,
+        requires_confirmation=False,
+        category="core",
+    )
+
+
+def _list_registered_specs(registry: FunctionRegistry) -> list[Any]:
+    for attr in ("list_actions", "list_specs", "all_specs", "specs"):
+        candidate = getattr(registry, attr, None)
+        if callable(candidate):
+            return list(candidate())
+        if isinstance(candidate, dict):
+            return list(candidate.values())
+        if isinstance(candidate, (list, tuple, set)):
+            return list(candidate)
+    return []

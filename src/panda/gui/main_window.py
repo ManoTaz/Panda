@@ -1,0 +1,435 @@
+"""Janela principal do Panda com navegação lateral e as 7 visões obrigatórias."""
+
+from __future__ import annotations
+
+from PySide6.QtCore import Qt, Slot
+from PySide6.QtGui import QCloseEvent
+from PySide6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from panda.audio.wake_word import WakeWordListener
+from panda.core.orchestrator import PandaOrchestrator, PipelineResult
+from panda.gui.floating_avatar import FloatingAvatarWidget
+from panda.gui.hotkey import GlobalHotkeyManager
+from panda.gui.theme import build_app_stylesheet, create_panda_icon
+from panda.gui.tray import PandaTrayIcon
+from panda.gui.views import (
+    AppsView,
+    HistoryView,
+    PreferencesView,
+    RoutinesView,
+    SitesView,
+    StatusView,
+    VoiceAISettingsView,
+)
+from panda.gui.worker import PipelineWorker
+
+
+class MainWindow(QMainWindow):
+    """Janela principal PySide6 integrando as 7 visões, worker, bandeja e atalho global."""
+
+    def __init__(
+        self,
+        orchestrator: PandaOrchestrator,
+        *,
+        hotkey_manager: GlobalHotkeyManager | None = None,
+        mute_hotkey_manager: GlobalHotkeyManager | None = None,
+        tray_icon: PandaTrayIcon | None = None,
+        floating_avatar: FloatingAvatarWidget | None = None,
+        minimize_to_tray: bool = True,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.orchestrator = orchestrator
+        self.hotkey_manager = hotkey_manager
+        self.mute_hotkey_manager = mute_hotkey_manager
+        self.tray_icon = tray_icon
+        self.floating_avatar = floating_avatar
+        self.force_quit = False
+        self._minimize_to_tray = minimize_to_tray
+        self._tray_notified = False
+        self._is_shut_down = False
+
+        self.setWindowTitle("Panda — Assistente de Voz Desktop")
+        self.setWindowIcon(create_panda_icon())
+        self.resize(1060, 700)
+        self.setMinimumSize(860, 560)
+
+        self.worker = PipelineWorker(self.orchestrator)
+        self.worker.start()
+
+        cfg = self.orchestrator.config
+        self.wake_listener = WakeWordListener(
+            wake_words=cfg.wake_words,
+            whisper_model=cfg.wake_word_whisper_model,
+            device=cfg.whisper_device,
+            compute_type=cfg.whisper_compute_type,
+            language=cfg.whisper_language,
+            input_device=cfg.audio_input_device,
+            sample_rate=cfg.audio_sample_rate,
+        )
+
+        self._build_ui()
+        self._connect_signals()
+        self._sync_initial_state()
+
+    def _build_ui(self) -> None:
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QHBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # Barra lateral compacta
+        sidebar = QFrame()
+        sidebar.setObjectName("SidebarFrame")
+        sidebar.setFixedWidth(210)
+        side_layout = QVBoxLayout(sidebar)
+        side_layout.setContentsMargins(10, 16, 10, 14)
+        side_layout.setSpacing(12)
+
+        brand_box = QVBoxLayout()
+        brand_box.setContentsMargins(8, 0, 8, 4)
+        brand_box.setSpacing(2)
+        brand_title = QLabel("Panda")
+        brand_title.setObjectName("BrandTitle")
+        brand_sub = QLabel("Assistente Desktop pt-BR")
+        brand_sub.setObjectName("BrandSubtitle")
+        brand_box.addWidget(brand_title)
+        brand_box.addWidget(brand_sub)
+        side_layout.addLayout(brand_box)
+
+        self.nav_list = QListWidget()
+        self.nav_list.setObjectName("SidebarNav")
+        nav_items = [
+            "Status",
+            "Aplicativos",
+            "Sites",
+            "Rotinas",
+            "Histórico",
+            "Voz e IA",
+            "Preferências",
+        ]
+        for label in nav_items:
+            item = QListWidgetItem(label)
+            item.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            self.nav_list.addItem(item)
+        side_layout.addWidget(self.nav_list, 1)
+
+        root.addWidget(sidebar)
+
+        # Área principal (7 telas)
+        self.stack = QStackedWidget()
+        self.status_view = StatusView()
+        self.apps_view = AppsView(self.orchestrator.apps_repo)
+        self.sites_view = SitesView(self.orchestrator.sites_repo)
+        self.routines_view = RoutinesView(
+            self.orchestrator.routines_repo,
+            self.orchestrator.registry,
+        )
+        self.history_view = HistoryView(self.orchestrator.history_repo)
+        self.voice_ai_settings_view = VoiceAISettingsView(
+            self.orchestrator.settings_repo,
+            self.orchestrator,
+        )
+        self.preferences_view = PreferencesView(
+            self.orchestrator.settings_repo,
+            self.orchestrator,
+        )
+
+        self.views: list[QWidget] = [
+            self.status_view,
+            self.apps_view,
+            self.sites_view,
+            self.routines_view,
+            self.history_view,
+            self.voice_ai_settings_view,
+            self.preferences_view,
+        ]
+        for view in self.views:
+            self.stack.addWidget(view)
+
+        root.addWidget(self.stack, 1)
+
+        self.nav_list.setCurrentRow(0)
+
+    def _connect_signals(self) -> None:
+        self.nav_list.currentRowChanged.connect(self._on_nav_changed)
+
+        # StatusView -> PipelineWorker
+        self.status_view.voice_requested.connect(self.trigger_voice_command)
+        self.status_view.text_submitted.connect(self.submit_text_command)
+        self.status_view.confirmation_responded.connect(self.submit_confirmation)
+        self.status_view.clarification_replied.connect(self.submit_clarification)
+        self.status_view.silent_mode_toggled.connect(self._on_silent_toggled_from_ui)
+        self.status_view.wake_word_toggled.connect(self.set_wake_word_enabled)
+
+        # PipelineWorker -> StatusView & HistoryView
+        self.worker.state_changed.connect(self.status_view.set_state)
+        self.worker.busy_changed.connect(self.status_view.set_busy)
+        self.worker.busy_changed.connect(self.wake_listener.set_paused)
+        self.worker.result_ready.connect(self._on_pipeline_result)
+        self.worker.error_occurred.connect(self._on_worker_error)
+
+        # WakeWordListener
+        self.wake_listener.wake_word_detected.connect(self.trigger_voice_command)
+        self.wake_listener.command_detected.connect(self.submit_text_command)
+        self.wake_listener.error_occurred.connect(self._on_wake_word_error)
+
+        # VoiceAISettingsView -> GlobalHotkeyManager & FloatingAvatar
+        self.voice_ai_settings_view.hotkey_changed.connect(self._on_hotkey_changed)
+        self.voice_ai_settings_view.mute_hotkey_changed.connect(self._on_mute_hotkey_changed)
+        self.voice_ai_settings_view.settings_saved.connect(self._sync_avatar_from_config)
+        self.voice_ai_settings_view.settings_saved.connect(self._sync_wake_word_from_config)
+
+        # GlobalHotkeyManager
+        if self.hotkey_manager is not None:
+            self.hotkey_manager.hotkey_triggered.connect(self.trigger_voice_command)
+            self.hotkey_manager.registration_failed.connect(self._on_hotkey_failed)
+            self.hotkey_manager.registration_succeeded.connect(self._on_hotkey_succeeded)
+
+        if self.mute_hotkey_manager is not None:
+            self.mute_hotkey_manager.hotkey_triggered.connect(self.toggle_wake_word)
+
+        # PandaTrayIcon
+        if self.tray_icon is not None:
+            self.tray_icon.open_requested.connect(self.restore_and_focus)
+            self.tray_icon.listen_requested.connect(self.trigger_voice_command)
+            self.tray_icon.wake_word_toggled.connect(self.set_wake_word_enabled)
+            self.tray_icon.avatar_toggle_requested.connect(self.toggle_floating_avatar)
+            self.tray_icon.silent_toggled.connect(self.status_view.set_silent_mode)
+            self.tray_icon.quit_requested.connect(self.request_quit)
+
+        # FloatingAvatarWidget
+        if self.floating_avatar is not None:
+            self.floating_avatar.listen_requested.connect(self.trigger_voice_command)
+            self.floating_avatar.wake_word_toggled.connect(self.set_wake_word_enabled)
+            self.floating_avatar.open_panel_requested.connect(self.restore_and_focus)
+            self.floating_avatar.silent_toggled.connect(self.status_view.set_silent_mode)
+            self.floating_avatar.confirmation_responded.connect(self.submit_confirmation)
+            self.floating_avatar.quit_requested.connect(self.request_quit)
+            self.worker.state_changed.connect(self.floating_avatar.set_state)
+
+    def _sync_initial_state(self) -> None:
+        self.status_view.set_state(self.orchestrator.state)
+        self.status_view.set_silent_mode(self.orchestrator.silent_mode)
+        self._sync_avatar_from_config()
+        self._sync_wake_word_from_config()
+        if self.hotkey_manager is not None:
+            self.status_view.set_hotkey_status(
+                self.orchestrator.config.global_hotkey,
+                self.hotkey_manager.is_registered,
+                self.hotkey_manager.last_error,
+            )
+
+    @Slot(int)
+    def _on_nav_changed(self, index: int) -> None:
+        if 0 <= index < self.stack.count():
+            self.stack.setCurrentIndex(index)
+            current = self.stack.widget(index)
+            if current is self.history_view:
+                self.history_view.refresh()
+            elif current is self.apps_view:
+                self.apps_view.refresh()
+            elif current is self.sites_view:
+                self.sites_view.refresh()
+            elif current is self.routines_view:
+                self.routines_view.refresh_actions_catalog()
+                self.routines_view.refresh()
+
+    @Slot()
+    def trigger_voice_command(self) -> None:
+        self.nav_list.setCurrentRow(0)
+        self.wake_listener.set_paused(True)
+        self.worker.submit_voice(speak=not self.orchestrator.silent_mode)
+
+    @Slot(str)
+    def submit_text_command(self, text: str) -> None:
+        self.worker.submit_text(text, source="text", speak=not self.orchestrator.silent_mode)
+
+    @Slot(str, bool)
+    def submit_confirmation(self, token: str, approved: bool) -> None:
+        self.worker.submit_confirm(token, approved, speak=not self.orchestrator.silent_mode)
+
+    @Slot(str)
+    def submit_clarification(self, reply: str) -> None:
+        self.worker.submit_text(reply, source="text", speak=not self.orchestrator.silent_mode)
+
+    @Slot(bool)
+    def _on_silent_toggled_from_ui(self, enabled: bool) -> None:
+        self.orchestrator.set_silent_mode(enabled)
+        if self.tray_icon is not None:
+            self.tray_icon.sync_silent_state(enabled)
+        if self.floating_avatar is not None:
+            self.floating_avatar.set_silent_mode(enabled)
+
+    @Slot()
+    def _sync_avatar_from_config(self) -> None:
+        if self.floating_avatar is None:
+            return
+        cfg = self.orchestrator.config
+        self.floating_avatar.set_bubbles_enabled(cfg.speech_bubbles_enabled)
+        self.floating_avatar.set_silent_mode(self.orchestrator.silent_mode)
+        if cfg.floating_avatar_enabled:
+            self.floating_avatar.show()
+        else:
+            self.floating_avatar.hide_with_bubble()
+
+    @Slot()
+    def _sync_wake_word_from_config(self) -> None:
+        cfg = self.orchestrator.config
+        self.wake_listener.update_settings(
+            wake_words=cfg.wake_words,
+            whisper_model=cfg.wake_word_whisper_model,
+            device=cfg.whisper_device,
+            compute_type=cfg.whisper_compute_type,
+            language=cfg.whisper_language,
+            input_device=cfg.audio_input_device,
+            sample_rate=cfg.audio_sample_rate,
+        )
+        self._apply_wake_word_ui_and_listener(bool(cfg.wake_word_enabled))
+
+    def _apply_wake_word_ui_and_listener(self, enabled: bool) -> None:
+        self.status_view.set_wake_word_enabled(enabled)
+        if self.tray_icon is not None:
+            self.tray_icon.sync_wake_word_state(enabled)
+        if self.floating_avatar is not None:
+            self.floating_avatar.set_wake_word_enabled(enabled)
+        self.wake_listener.set_enabled(enabled)
+        if enabled and not self.wake_listener.isRunning():
+            self.wake_listener.start()
+
+    @Slot(bool)
+    def set_wake_word_enabled(self, enabled: bool) -> None:
+        self.orchestrator.settings_repo.set("wake_word_enabled", bool(enabled))
+        self.orchestrator.reload_settings()
+        self._apply_wake_word_ui_and_listener(bool(enabled))
+        self.voice_ai_settings_view.load_from_config()
+        msg = (
+            "Escuta contínua ativada (diga 'Panda')."
+            if enabled
+            else "Escuta contínua pausada (mutada)."
+        )
+        if self.floating_avatar is not None and self.floating_avatar.isVisible():
+            self.floating_avatar.show_bubble(msg, title="Panda", timeout_ms=3500)
+
+    @Slot()
+    def toggle_wake_word(self) -> None:
+        self.set_wake_word_enabled(not self.wake_listener.is_enabled())
+
+    @Slot(str)
+    def _on_wake_word_error(self, message: str) -> None:
+        self._apply_wake_word_ui_and_listener(False)
+        self.status_view.show_error(message)
+        if self.floating_avatar is not None and self.floating_avatar.isVisible():
+            self.floating_avatar.show_bubble(message, title="Panda — Aviso", timeout_ms=5000)
+
+    @Slot(str)
+    def _on_mute_hotkey_changed(self, hotkey_str: str) -> None:
+        if self.mute_hotkey_manager is not None:
+            self.mute_hotkey_manager.re_register(hotkey_str)
+
+    @Slot()
+    def toggle_floating_avatar(self) -> None:
+        if self.floating_avatar is None:
+            return
+        if self.floating_avatar.isVisible():
+            self.floating_avatar.hide_with_bubble()
+        else:
+            self.floating_avatar.show()
+            self.floating_avatar.raise_()
+
+    @Slot(object)
+    def _on_pipeline_result(self, result: PipelineResult) -> None:
+        self.status_view.apply_result(result)
+        self.history_view.refresh()
+        if self.floating_avatar is not None:
+            self.floating_avatar.apply_result(result)
+
+    @Slot(str)
+    def _on_worker_error(self, message: str) -> None:
+        self.status_view.show_error(message)
+        if self.floating_avatar is not None:
+            self.floating_avatar.show_bubble(message, title="Panda — Erro")
+
+    @Slot(str)
+    def _on_hotkey_changed(self, hotkey_str: str) -> None:
+        if self.hotkey_manager is None:
+            self.status_view.set_hotkey_status(hotkey_str, False, None)
+            return
+        ok, err = self.hotkey_manager.re_register(hotkey_str)
+        self.status_view.set_hotkey_status(hotkey_str, ok, err)
+
+    @Slot(str)
+    def _on_hotkey_failed(self, error_msg: str) -> None:
+        self.status_view.set_hotkey_status(
+            self.orchestrator.config.global_hotkey,
+            False,
+            error_msg,
+        )
+        if self.tray_icon is not None:
+            self.tray_icon.notify("Atalho Global do Panda", error_msg)
+
+    @Slot(str)
+    def _on_hotkey_succeeded(self, hotkey_str: str) -> None:
+        self.status_view.set_hotkey_status(hotkey_str, True, None)
+
+    @Slot()
+    def restore_and_focus(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    @Slot()
+    def request_quit(self) -> None:
+        self.force_quit = True
+        self.shutdown()
+        self.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
+    def shutdown(self) -> None:
+        if self._is_shut_down:
+            return
+        self._is_shut_down = True
+        if self.floating_avatar is not None:
+            self.floating_avatar.hide_with_bubble()
+            self.floating_avatar.close()
+        self.wake_listener.shutdown()
+        self.apps_view.shutdown()
+        self.worker.shutdown()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if not self.force_quit and self._minimize_to_tray:
+            event.ignore()
+            self.hide()
+            if self.tray_icon is not None and not self._tray_notified:
+                self.tray_icon.notify(
+                    "Panda",
+                    "O Panda continua ativo em segundo plano na bandeja do sistema.",
+                )
+                self._tray_notified = True
+            return
+
+        self.shutdown()
+        super().closeEvent(event)
+
+
+def apply_dark_theme(app: QApplication) -> None:
+    """Aplica tema escuro e ícone padrão ao QApplication."""
+    app.setStyleSheet(build_app_stylesheet())
+    app.setWindowIcon(create_panda_icon())
+
+
+__all__ = ["MainWindow", "apply_dark_theme"]
