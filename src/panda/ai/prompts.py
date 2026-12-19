@@ -47,6 +47,7 @@ def build_system_prompt(ctx: InterpretationContext) -> str:
         f"- Mecanismo de busca padrão (default_search_engine): {default_search}",
         f"- Pastas de música local: {json.dumps(local_music_dirs, ensure_ascii=False)}",
         "Exemplo de uso de preferência e contexto:",
+        '- "Toque minha playlist Treino" -> play_music(query="Treino", service="spotify", playlist=true). Preserve o nome da lista. Se faltar o nome, pergunte qual playlist.',
         '- "Coloca Everlong pra tocar aí" -> chame play_music(query="Everlong") usando o serviço padrão (sem exigir que o usuário diga o nome do app/serviço).',
         '- "Pesquisa previsão do tempo" -> chame search_web(query="previsão do tempo") usando o mecanismo padrão.',
         '- "Aumenta o volume dele" / "Fecha ele" -> resolva "ele/dele" usando o aplicativo ou entidade mais recente do contexto.',

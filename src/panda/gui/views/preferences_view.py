@@ -243,8 +243,10 @@ class PreferencesView(QWidget):
 
     def _refresh_spotify_status(self) -> None:
         client = self._get_spotify_oauth_client()
-        if client.is_connected():
-            self.spotify_status_label.setText("Conectado (Web API ativa)")
+        if client.is_connected() and not client.has_playlist_access():
+            self.spotify_status_label.setText("Reconecte o Spotify para permitir acesso às playlists.")
+        elif client.is_connected():
+            self.spotify_status_label.setText("Autorização salva. Reprodução exige Premium.")
         else:
             self.spotify_status_label.setText("Não conectado (usa busca por URI)")
 
@@ -269,7 +271,7 @@ class PreferencesView(QWidget):
     def _on_spotify_auth_ok(self) -> None:
         self.spotify_connect_button.setEnabled(True)
         self._refresh_spotify_status()
-        self._set_feedback("Spotify conectado! Agora músicas tocarão automaticamente.", "success")
+        self._set_feedback("Spotify autorizado. A reprodução requer Premium e um dispositivo disponível.", "success")
 
     def _on_spotify_auth_failed(self, err: str) -> None:
         self.spotify_connect_button.setEnabled(True)

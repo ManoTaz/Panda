@@ -68,12 +68,12 @@ class PandaConfig(BaseModel):
     db_path: Path = Field(default=None)  # type: ignore[assignment]
 
     ollama_base_url: str = "http://127.0.0.1:11434"
-    ollama_model: str = "qwen2.5:7b"
+    ollama_model: str = "gemma4:12b"
     ollama_timeout_s: float = Field(default=30.0, gt=0)
 
     whisper_model: str = "small"
-    whisper_device: str = "cpu"
-    whisper_compute_type: str = "int8"
+    whisper_device: str = "auto"
+    whisper_compute_type: str = "auto"
     whisper_language: str = "pt"
 
     piper_executable: Path | None = None
@@ -101,7 +101,7 @@ class PandaConfig(BaseModel):
     mute_hotkey: str = "Ctrl+Alt+M"
     wake_word_enabled: bool = False
     wake_words: str = "panda, ei panda, ok panda"
-    wake_word_whisper_model: str = "tiny"
+    wake_word_whisper_model: str = "small"
     context_window_turns: int = Field(default=8, ge=1)
     confirmation_ttl_seconds: int = Field(default=60, ge=1)
 

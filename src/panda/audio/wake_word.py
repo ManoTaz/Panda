@@ -12,6 +12,8 @@ from typing import Any
 
 from PySide6.QtCore import QThread, Signal
 
+from panda.audio.base import AudioResult
+from panda.stt.faster_whisper_stt import DEFAULT_WHISPER_INITIAL_PROMPT, FasterWhisperSTT
 from panda.audio.capture import _rms_int16, _to_pcm_bytes
 
 logger = logging.getLogger("panda.audio.wake_word")
@@ -72,6 +74,36 @@ def extract_wake_command(transcription: str, wake_words: list[str]) -> tuple[boo
     return False, ""
 
 
+class _SpeechWindow:
+    """Collect 80 ms blocks with a noise floor measured during idle time."""
+
+    def __init__(self, threshold: float):
+        self.threshold = threshold
+        self.idle: deque[float] = deque(maxlen=25)
+        self.pre_roll: deque[bytes] = deque(maxlen=5)
+        self.frames: list[bytes] = []
+        self.silence = 0
+        self.trigger = threshold
+
+    def feed(self, block: bytes) -> bytes | None:
+        rms = _rms_int16(block)
+        if not self.frames:
+            self.pre_roll.append(block)
+            if len(self.idle) >= 5:
+                noise = sorted(self.idle)[len(self.idle) // 2]
+                self.trigger = max(45.0, min(self.threshold * 3, noise * 2.5))
+            if rms < self.trigger:
+                self.idle.append(rms)
+                return None
+            self.frames = list(self.pre_roll)
+            return None
+        self.frames.append(block)
+        self.silence = self.silence + 1 if rms < self.trigger * 0.75 else 0
+        if self.silence < 9 and len(self.frames) < 150:
+            return None
+        return b"".join(self.frames)
+
+
 class WakeWordListener(QThread):
     """Thread em segundo plano que detecta fala via RMS e verifica wake word com Whisper."""
 
@@ -107,7 +139,7 @@ class WakeWordListener(QThread):
         self._stop_event = threading.Event()
         self._enabled = False
         self._paused = False
-        self._model: Any = None
+        self._engine: FasterWhisperSTT | None = None
         self._model_key: tuple[str, str, str] | None = None
 
     def set_enabled(self, enabled: bool) -> None:
@@ -147,38 +179,29 @@ class WakeWordListener(QThread):
         self._stop_event.set()
         self.wait(3000)
 
-    def _get_or_load_model(self) -> Any:
-        key = (self._whisper_model_name, self._device, self._compute_type)
-        if self._model is not None and self._model_key == key:
-            return self._model
-        from faster_whisper import WhisperModel  # type: ignore[import-not-found]
-
-        self._model = WhisperModel(
-            self._whisper_model_name,
-            device=self._device,
-            compute_type=self._compute_type,
-        )
-        self._model_key = key
-        return self._model
-
     def _transcribe_pcm(self, pcm_bytes: bytes) -> str:
+        with self._lock:
+            key = (self._whisper_model_name, self._device, self._compute_type)
+            language, rate = self._language, self._sample_rate
+            wake_hint = ", ".join(self._wake_words)
+        if self._engine is None or self._model_key != key:
+            self._engine = FasterWhisperSTT(
+                model_size=key[0], device=key[1], compute_type=key[2],
+                beam_size=2, vad_parameters={"min_silence_duration_ms": 300, "speech_pad_ms": 200},
+            )
+            self._model_key = key
+        self._engine.language = language
+        self._engine.initial_prompt = (
+            f"{wake_hint}. Comandos curtos em português brasileiro. {DEFAULT_WHISPER_INITIAL_PROMPT}"
+        )
+        # Boost quiet utterances without clipping or amplifying silence indefinitely.
         import numpy as np
 
-        model = self._get_or_load_model()
-        audio_i16 = np.frombuffer(pcm_bytes, dtype=np.int16)
-        audio_f32 = audio_i16.astype(np.float32) / 32768.0
-        wake_hint = ", ".join(self._wake_words)
-        prompt = f"{wake_hint}. Comandos curtos em português brasileiro."
-        segments, _ = model.transcribe(
-            audio_f32,
-            language=self._language,
-            vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 300, "speech_pad_ms": 200},
-            beam_size=2,
-            condition_on_previous_text=False,
-            initial_prompt=prompt,
-        )
-        return " ".join(seg.text.strip() for seg in segments if getattr(seg, "text", "").strip())
+        samples = np.frombuffer(pcm_bytes, dtype="<i2").astype(np.float32)
+        peak = float(np.max(np.abs(samples), initial=0))
+        if 0 < peak < 12000:
+            pcm_bytes = (samples * min(8.0, 12000 / peak)).astype("<i2").tobytes()
+        return self._engine.transcribe(AudioResult.from_pcm(pcm_bytes, sample_rate=rate)).text
 
     def run(self) -> None:
         try:
@@ -187,8 +210,6 @@ class WakeWordListener(QThread):
             logger.warning("WakeWordListener indisponível (sounddevice ausente): %s", exc)
             return
 
-        chunk_samples = max(480, int(self._sample_rate * 0.08))
-        pre_roll: deque[bytes] = deque(maxlen=5)
 
         while not self._stop_event.is_set():
             with self._lock:
@@ -200,6 +221,7 @@ class WakeWordListener(QThread):
                 time.sleep(0.15)
                 continue
 
+            chunk_samples = max(480, int(sr * 0.08))
             queue_chunks: deque[bytes] = deque()
             chunk_event = threading.Event()
 
@@ -218,12 +240,7 @@ class WakeWordListener(QThread):
                     device=dev,
                     callback=_callback,
                 ):
-                    speech_chunks: list[bytes] = []
-                    in_speech = False
-                    silence_chunks = 0
-                    max_speech_chunks = max(10, int(2.2 * sr / chunk_samples))
-                    max_silence_chunks = max(3, int(0.45 * sr / chunk_samples))
-
+                    window = _SpeechWindow(self._rms_threshold)
                     while not self._stop_event.is_set():
                         with self._lock:
                             still_active = self._enabled and not self._paused
@@ -236,26 +253,9 @@ class WakeWordListener(QThread):
                             chunk_event.clear()
                             continue
 
-                        chunk = queue_chunks.popleft()
-                        rms = _rms_int16(chunk)
-
-                        if not in_speech:
-                            pre_roll.append(chunk)
-                            if rms >= self._rms_threshold:
-                                in_speech = True
-                                speech_chunks = list(pre_roll)
-                                silence_chunks = 0
-                        else:
-                            speech_chunks.append(chunk)
-                            if rms < self._rms_threshold:
-                                silence_chunks += 1
-                            else:
-                                silence_chunks = 0
-
-                            if silence_chunks >= max_silence_chunks or len(speech_chunks) >= max_speech_chunks:
-                                captured_pcm = b"".join(speech_chunks)
-                                pre_roll.clear()
-                                break
+                        captured_pcm = window.feed(queue_chunks.popleft())
+                        if captured_pcm is not None:
+                            break
             except Exception as exc:
                 logger.warning("Falha ao abrir microfone para wake word: %s", exc)
                 self.error_occurred.emit(

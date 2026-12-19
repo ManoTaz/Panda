@@ -9,6 +9,8 @@ import secrets
 import threading
 import time
 import webbrowser
+import unicodedata
+import re
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any, Callable
@@ -19,7 +21,15 @@ import httpx
 SPOTIFY_AUTH_URL = "https://accounts.spotify.com/authorize"
 SPOTIFY_TOKEN_URL = "https://accounts.spotify.com/api/token"
 SPOTIFY_API_BASE = "https://api.spotify.com/v1"
-SPOTIFY_SCOPES = "user-modify-playback-state user-read-playback-state"
+PLAYLIST_SCOPES = {"playlist-read-private", "playlist-read-collaborative"}
+SPOTIFY_SCOPES = "user-modify-playback-state user-read-playback-state " + " ".join(sorted(PLAYLIST_SCOPES))
+
+
+def _playlist_key(name: str) -> str:
+    folded = unicodedata.normalize("NFD", name.casefold())
+    plain = "".join(c for c in folded if not unicodedata.combining(c))
+    return " ".join(re.findall(r"[^\W_]+", plain))
+
 
 
 class SpotifyOAuthError(RuntimeError):
@@ -88,7 +98,9 @@ class SpotifyOAuthClient:
         if not self.client_id:
             return False
         tokens = self._load_tokens()
-        return bool(tokens.get("refresh_token") or tokens.get("access_token"))
+        return tokens.get("client_id") == self.client_id and bool(
+            tokens.get("refresh_token") or tokens.get("access_token")
+        )
 
     def authorize_interactive(self, timeout_s: float = 120.0) -> bool:
         """Abre o navegador para login OAuth PKCE e captura o código no callback local."""
@@ -199,6 +211,7 @@ class SpotifyOAuthClient:
             {
                 "client_id": self.client_id,
                 "access_token": payload["access_token"],
+                "scope": payload.get("scope", SPOTIFY_SCOPES),
                 "refresh_token": payload.get("refresh_token", ""),
                 "expires_at": time.time() + expires_in,
             }
@@ -207,7 +220,7 @@ class SpotifyOAuthClient:
 
     def get_valid_access_token(self) -> str:
         tokens = self._load_tokens()
-        if not tokens:
+        if not self.client_id or tokens.get("client_id") != self.client_id:
             raise SpotifyOAuthError("Spotify não está conectado. Conecte na aba Preferências.")
 
         access_token = str(tokens.get("access_token") or "")
@@ -241,57 +254,111 @@ class SpotifyOAuthClient:
             {
                 "client_id": self.client_id or str(tokens.get("client_id") or ""),
                 "access_token": new_access,
+                "scope": payload.get("scope", tokens.get("scope", "")),
                 "refresh_token": new_refresh,
                 "expires_at": time.time() + expires_in,
             }
         )
         return new_access
 
-    def search_and_play(self, query: str) -> tuple[str, str]:
-        """Busca a faixa/artista mais relevante e inicia reprodução na Spotify Web API."""
+    def has_playlist_access(self) -> bool:
+        return PLAYLIST_SCOPES.issubset(str(self._load_tokens().get("scope", "")).split())
+
+    @staticmethod
+    def _find_playlist(client: httpx.Client, headers: dict[str, str], query: str) -> tuple[str, str]:
+        key = _playlist_key(query)
+        if not key:
+            raise SpotifyOAuthError("Diga o nome da playlist ou informe o link do Spotify.")
+        matches: dict[str, str] = {}
+        offset = 0
+        while True:
+            response = client.get(
+                f"{SPOTIFY_API_BASE}/me/playlists",
+                params={"limit": 50, "offset": offset}, headers=headers,
+            )
+            if response.status_code in (401, 403):
+                raise SpotifyOAuthError("Reconecte o Spotify em Preferências para permitir a leitura das playlists.")
+            if response.status_code >= 400:
+                raise SpotifyOAuthError(f"Erro ao consultar playlists (HTTP {response.status_code}).")
+            page = response.json()
+            items = page.get("items") or []
+            for item in items:
+                if not item:
+                    continue
+                name, uri = item.get("name") or "", item.get("uri") or ""
+                if uri.startswith("spotify:playlist:") and _playlist_key(name) == key:
+                    matches[uri] = name
+            if not page.get("next") or not items:
+                break
+            offset += len(items)
+        if not matches:
+            raise SpotifyOAuthError(f"Não encontrei a playlist '{query}' na sua biblioteca. Confira o nome ou use o link.")
+        if len(matches) > 1:
+            raise SpotifyOAuthError("Há playlists com o mesmo nome. Informe o link do Spotify para escolher uma.")
+        uri, name = next(iter(matches.items()))
+        return name, uri
+
+    def search_and_play(self, query: str, *, playlist: bool = False) -> tuple[str, str]:
         token = self.get_valid_access_token()
         headers = {"Authorization": f"Bearer {token}"}
 
         with self._build_client() as client:
-            search_resp = client.get(
-                f"{SPOTIFY_API_BASE}/search",
-                params={"q": query, "type": "track,artist,playlist", "limit": 1},
-                headers=headers,
-            )
-            if search_resp.status_code >= 400:
-                raise SpotifyOAuthError(
-                    f"Erro ao buscar '{query}' no Spotify (HTTP {search_resp.status_code})."
-                )
-            search_data = search_resp.json()
-
-            play_body: dict[str, Any] = {}
-            label = query
-            uri = ""
-
-            tracks = (search_data.get("tracks") or {}).get("items") or []
-            if tracks:
-                top = tracks[0]
-                uri = str(top["uri"])
-                track_name = str(top.get("name") or query)
-                artists = ", ".join(
-                    str(a.get("name") or "") for a in (top.get("artists") or []) if a.get("name")
-                )
-                label = f"{track_name} — {artists}" if artists else track_name
-                play_body = {"uris": [uri]}
-            else:
-                artists_items = (search_data.get("artists") or {}).get("items") or []
-                playlists = (search_data.get("playlists") or {}).get("items") or []
-                fallback_item = artists_items[0] if artists_items else (playlists[0] if playlists else None)
-                if fallback_item is None:
-                    raise SpotifyOAuthError(f"Nenhum resultado encontrado no Spotify para '{query}'.")
-                uri = str(fallback_item["uri"])
-                label = str(fallback_item.get("name") or query)
+            if playlist:
+                if query.startswith("spotify:playlist:"):
+                    label, uri = "playlist", query
+                else:
+                    if not self.has_playlist_access():
+                        raise SpotifyOAuthError("Reconecte o Spotify em Preferências para autorizar a leitura das playlists.")
+                    label, uri = self._find_playlist(client, headers, query)
                 play_body = {"context_uri": uri}
+            else:
+                search_resp = client.get(
+                    f"{SPOTIFY_API_BASE}/search",
+                    params={"q": query, "type": "track,artist,playlist", "limit": 1},
+                    headers=headers,
+                )
+                if search_resp.status_code >= 400:
+                    raise SpotifyOAuthError(
+                        f"Erro ao buscar '{query}' no Spotify (HTTP {search_resp.status_code})."
+                    )
+                search_data = search_resp.json()
+
+                label = query
+                uri = ""
+
+                tracks = (search_data.get("tracks") or {}).get("items") or []
+                artists_items = (search_data.get("artists") or {}).get("items") or []
+                artist = next((item for item in artists_items if item and item.get("uri")
+                               and str(item.get("name", "")).casefold() == query.strip().casefold()), None)
+                if artist:
+                    uri = artist["uri"]
+                    label = artist["name"]
+                    play_body = {"context_uri": uri}
+                elif tracks:
+                    top = tracks[0]
+                    uri = str(top["uri"])
+                    track_name = str(top.get("name") or query)
+                    artists = ", ".join(
+                        str(a.get("name") or "") for a in (top.get("artists") or []) if a.get("name")
+                    )
+                    label = f"{track_name} — {artists}" if artists else track_name
+                    play_body = {"uris": [uri]}
+                else:
+                    playlists = (search_data.get("playlists") or {}).get("items") or []
+                    fallback_item = artists_items[0] if artists_items else (playlists[0] if playlists else None)
+                    if fallback_item is None:
+                        raise SpotifyOAuthError(f"Nenhum resultado encontrado no Spotify para '{query}'.")
+                    uri = str(fallback_item["uri"])
+                    label = str(fallback_item.get("name") or query)
+                    play_body = {"context_uri": uri}
 
             dev_resp = client.get(f"{SPOTIFY_API_BASE}/me/player/devices", headers=headers)
+            if dev_resp.status_code >= 400:
+                raise SpotifyOAuthError(f"Erro ao consultar dispositivos do Spotify (HTTP {dev_resp.status_code}).")
             device_id: str | None = None
             if dev_resp.status_code == 200:
                 devices = (dev_resp.json() or {}).get("devices") or []
+                devices = [d for d in devices if d.get("id") and not d.get("is_restricted")]
                 active = next((d for d in devices if d.get("is_active")), None)
                 computer = next(
                     (d for d in devices if str(d.get("type", "")).lower() == "computer" and not d.get("is_restricted")),
@@ -318,7 +385,7 @@ class SpotifyOAuthClient:
                 )
             if play_resp.status_code >= 400:
                 raise SpotifyOAuthError(
-                    f"Erro ao iniciar reprodução no Spotify (HTTP {play_resp.status_code}): {play_resp.text}"
+                    f"Erro ao iniciar reprodução no Spotify (HTTP {play_resp.status_code})."
                 )
 
             return label, uri

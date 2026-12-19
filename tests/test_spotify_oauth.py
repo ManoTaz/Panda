@@ -115,6 +115,9 @@ def test_preferences_view_persists_spotify_credentials(tmp_path: Path) -> None:
         pref.spotify_redirect_uri_input.setText("http://127.0.0.1:8888/callback")
         assert pref.save_preferences() is True
         assert orch.config.spotify_client_id == "my-spotify-client-id"
+        client = pref._get_spotify_oauth_client()
+        assert client is orch.action_deps.spotify_service._oauth_client
+        assert client.client_id == "my-spotify-client-id"
         assert orch.config.spotify_redirect_uri == "http://127.0.0.1:8888/callback"
     finally:
         win.force_quit = True
@@ -122,3 +125,27 @@ def test_preferences_view_persists_spotify_credentials(tmp_path: Path) -> None:
         win.close()
         db.close()
         QApplication.processEvents()
+
+
+def test_exact_artist_uses_context_and_reports_playback_denial(tmp_path):
+    requests = []
+    def handler(request):
+        if request.url.path.endswith("/search"):
+            return httpx.Response(200, json={
+                "artists": {"items": [{"name": "Nirvana", "uri": "spotify:artist:example"}]},
+                "tracks": {"items": [{"name": "Nirvana", "uri": "spotify:track:other"}]},
+            })
+        if request.url.path.endswith("/devices"):
+            return httpx.Response(200, json={"devices": [{"id": "desk", "type": "Computer"}]})
+        requests.append(json.loads(request.content))
+        return httpx.Response(403)
+
+    client = SpotifyOAuthClient(tmp_path, client_id="test", transport=httpx.MockTransport(handler))
+    client._save_tokens(dict(client_id="test", access_token="fake", expires_at=time.time()+500))
+    searches = []
+    result = SpotifyDesktopService(oauth_client=client, uri_opener=searches.append).play_query("nirvana")
+    assert requests == [{"context_uri": "spotify:artist:example"}]
+    assert searches == ["spotify:search:nirvana"]
+    assert "Premium" in result.message
+    client.update_credentials("other", "")
+    assert not client.is_connected()

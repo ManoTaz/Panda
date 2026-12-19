@@ -104,7 +104,7 @@ class VoiceAISettingsView(QWidget):
         ollama_form.addRow("URL do Ollama:", self.ollama_url_input)
 
         self.ollama_model_input = QLineEdit()
-        self.ollama_model_input.setPlaceholderText("qwen2.5:7b")
+        self.ollama_model_input.setPlaceholderText("gemma4:12b")
         ollama_form.addRow("Modelo:", self.ollama_model_input)
 
         self.ollama_timeout_spin = QDoubleSpinBox()
@@ -126,12 +126,16 @@ class VoiceAISettingsView(QWidget):
         whisper_form.addRow("Modelo Whisper:", self.whisper_model_combo)
 
         self.whisper_device_combo = QComboBox()
-        self.whisper_device_combo.addItems(["cpu", "cuda", "auto"])
+        self.whisper_device_combo.addItems(["auto", "cpu", "cuda"])
+        self.whisper_device_combo.setToolTip(
+            "Auto usa CUDA quando disponível e volta à CPU em caso de falha. "
+            "CUDA exige GPU NVIDIA e bibliotecas compatíveis."
+        )
         whisper_form.addRow("Dispositivo:", self.whisper_device_combo)
 
         self.whisper_compute_combo = QComboBox()
         self.whisper_compute_combo.setEditable(True)
-        self.whisper_compute_combo.addItems(["int8", "int8_float16", "float16", "float32"])
+        self.whisper_compute_combo.addItems(["auto", "int8", "int8_float16", "int8_float32", "float16", "float32"])
         whisper_form.addRow("Precisão (compute_type):", self.whisper_compute_combo)
 
         self.whisper_language_input = QLineEdit()
@@ -236,7 +240,8 @@ class VoiceAISettingsView(QWidget):
 
         self.wake_word_model_combo = QComboBox()
         self.wake_word_model_combo.setEditable(True)
-        self.wake_word_model_combo.addItems(["tiny", "base", "small"])
+        self.wake_word_model_combo.addItems(["tiny", "base", "small", "medium", "large-v3-turbo"])
+        self.wake_word_model_combo.setToolTip("Usado para ouvir Panda e o comando na mesma frase.")
         audio_form.addRow("Modelo Whisper (Ativação):", self.wake_word_model_combo)
 
         self.wake_word_enabled_checkbox = QCheckBox(
@@ -472,7 +477,7 @@ class VoiceAISettingsView(QWidget):
             return False
 
         wake_words_str = self.wake_words_input.text().strip() or "panda, ei panda, ok panda"
-        wake_word_model = self.wake_word_model_combo.currentText().strip() or "tiny"
+        wake_word_model = self.wake_word_model_combo.currentText().strip() or "small"
 
         piper_exe = self.piper_exe_input.text().strip() or None
         piper_model = self.piper_model_input.text().strip() or None

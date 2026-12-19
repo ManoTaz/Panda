@@ -91,3 +91,14 @@ def test_wake_word_switch_and_mute_hotkey_sync_gui(tmp_path: Path) -> None:
         win.close()
         db.close()
         QApplication.processEvents()
+
+
+def test_quiet_wake_phrase_and_long_command():
+    from panda.audio.wake_word import _SpeechWindow
+
+    window = _SpeechWindow(200)
+    quiet = bytes(2560)
+    voice = b"\x60\x00" * 1280
+    for block in [quiet] * 12 + [voice] * 6 + [quiet] * 6 + [voice] * 38 + [quiet] * 8:
+        assert window.feed(block) is None
+    assert window.feed(quiet).count(voice) == 44

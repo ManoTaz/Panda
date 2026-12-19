@@ -76,14 +76,12 @@ class AudioResult(BaseModel):
         """Build an AudioResult from raw 16-bit PCM bytes."""
         bytes_per_sec = max(1, sample_rate * channels * 2)
         duration_ms = int((len(pcm_bytes) / bytes_per_sec) * 1000)
-        result = cls(
+        return cls(
             pcm_bytes=pcm_bytes,
             sample_rate=sample_rate,
             channels=channels,
             duration_ms=duration_ms,
         )
-        result.wav_bytes = result.to_wav_bytes()
-        return result
 
     @classmethod
     def from_wav(cls, wav_bytes: bytes) -> AudioResult:

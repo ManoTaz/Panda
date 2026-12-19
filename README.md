@@ -19,7 +19,7 @@ A arquitetura separa estritamente:
 - Python **3.11+**
 - Dependências base: `pydantic`, `httpx`, `psutil`, `pywin32`, `PySide6`, `mutagen`, `pygame`
 - Opcionais recomendados para voz e áudio completo:
-  - **Ollama** instalado e em execução local (ex.: `http://127.0.0.1:11434`, modelo como `qwen2.5:7b`)
+  - **Ollama** instalado e em execução local (ex.: `http://127.0.0.1:11434`, modelo padrão `gemma4:12b`)
   - Extra `voice`: `faster-whisper`, `sounddevice`, `numpy`, `piper-tts`
   - Extra `audio`: `pycaw`, `comtypes` (o Panda também conta com fallback nativo em `ctypes` Core Audio COM)
 
@@ -49,7 +49,23 @@ python -m panda --voice
 python -m panda --gui
 ```
 
+### Playlists pessoais do Spotify
+
+Em **Preferências**, use **Conectar Spotify** e autorize a leitura das playlists privadas e colaborativas. Se conectou antes da atualização, repita a autorização. A reprodução pela API requer Premium e um dispositivo disponível.
+
+Diga “Panda, toque minha playlist Rock Nacional no Spotify”. A busca percorre as listas da sua biblioteca e compara o nome sem diferenciar maiúsculas, acentos e pontuação. Para nomes repetidos, cole o link da playlist em um comando de texto. A lista de nomes é consultada no momento do pedido e não é enviada ao modelo.
+
+### Aceleração do Whisper
+
+No Windows com GPU NVIDIA compatível, instale os extras com `python -m pip install -e ".[voice,cuda]"`. O extra `cuda` é separado de `all` para evitar o download das bibliotecas NVIDIA em máquinas que só usam CPU.
+
+Em **Voz e IA**, selecione `auto` em **Dispositivo** e **Precisão** e salve. Esse é o padrão de instalações novas. Escolhas anteriores persistem. No modo automático, o Panda tenta CUDA com float16 e usa CPU int8 se não houver GPU disponível ou se detectar falha de CUDA. A escolha explícita de `cuda` mostra o erro sem trocar de dispositivo. A palavra de ativação segue as mesmas opções, com seu próprio modelo.
+
+Para comparar transcrições, execute `python packaging/benchmark_whisper.py` no ambiente do Panda com o modelo small já armazenado localmente e uma voz SAPI pt-BR instalada. O teste usa seis comandos sintéticos em duas rodadas, ignora caixa, pontuação e acentos e mede a transcrição após aquecimento. Não acessa o microfone nem executa os comandos.
+
 ### Tempo de resposta por voz
+
+O **Modelo Whisper (Ativação)** ouve “Panda” e o comando dito na mesma frase. O padrão é `small`. Se já configurou `tiny`, altere esse campo em **Voz e IA**. O modelo principal controla a captura por atalho ou pelo botão de voz.
 
 Em **Voz e IA**, ajuste **Silêncio para encerrar a fala**. O padrão passou de 1,5 s para 1 s. Aumente para 1,5 s se o Panda cortar comandos com pausas. Valores já salvos têm prioridade sobre o padrão.
 

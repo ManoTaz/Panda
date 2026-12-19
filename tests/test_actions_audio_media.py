@@ -247,9 +247,8 @@ def test_local_music_mutagen_scan_media_control_routing_and_spotify_uri(
     assert spot_res.success is True
     assert spot_res.data["service"] == "spotify"
     assert spot_res.data["uri"] == "spotify:search:Foo%20Fighters%20Everlong"
-    assert launched_spotify_cmds == [
-        [str(fake_spotify_exe), "spotify:search:Foo%20Fighters%20Everlong"]
-    ]
+    assert opened_spotify_uris == ["spotify:search:Foo%20Fighters%20Everlong"]
+    assert not launched_spotify_cmds
 
     # Direct track URI validation
     uri, is_direct = SpotifyDesktopService.build_uri("https://open.spotify.com/track/5UWwZ5lm5PKu6eKsHAGxOk")

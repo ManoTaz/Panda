@@ -83,8 +83,9 @@ class PlayMusicArgs(BaseModel):
     query: str = Field(
         ...,
         min_length=1,
-        description="Nome da música, artista, álbum ou URI do Spotify.",
+        description="Nome da música, artista, álbum, playlist ou link do Spotify.",
     )
+    playlist: bool = Field(default=False, description="Use true para tocar uma playlist da biblioteca do Spotify. Passe apenas o nome ou link em query.")
     service: Literal["spotify", "local"] | None = Field(
         default=None,
         description="Serviço desejado ('spotify' ou 'local'). Se omitido, usa a preferência padrão.",
@@ -263,6 +264,10 @@ def register_audio_media_actions(registry: FunctionRegistry, deps: ActionDepende
 
     def handle_play_music(args: PlayMusicArgs) -> ActionResult:
         chosen_service = args.service
+        if chosen_service is None and (args.playlist or args.query.strip().lower().startswith(
+            ("spotify:playlist:", "https://open.spotify.com/playlist/")
+        )):
+            chosen_service = "spotify"
         if chosen_service is None:
             prefs = deps.settings_repo.get_preferences()
             raw_default = str(prefs.get("default_music_service", "spotify")).strip().casefold()
@@ -280,7 +285,7 @@ def register_audio_media_actions(registry: FunctionRegistry, deps: ActionDepende
             result = local_music.play_query(args.query)
         else:
             spotify = _get_spotify_service(deps)
-            result = spotify.play_query(args.query)
+            result = spotify.play_query(args.query, playlist=True) if args.playlist else spotify.play_query(args.query)
 
         if result.success:
             merged_updates = dict(result.context_updates)
@@ -345,7 +350,7 @@ def register_audio_media_actions(registry: FunctionRegistry, deps: ActionDepende
     )
     registry.register(
         name="play_music",
-        description="Toca uma música pelo nome/artista usando o serviço padrão (Spotify ou música local) ou o serviço informado.",
+        description="Toca música ou artista. Para playlists do Spotify, use playlist=true e o nome da lista em query.",
         args_model=PlayMusicArgs,
         handler=handle_play_music,
         safety_level=SafetyLevel.MODERATE,

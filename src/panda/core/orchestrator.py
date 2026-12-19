@@ -172,6 +172,10 @@ class PandaOrchestrator:
         self._pending_exec_meta: dict[str, _PendingExecMeta] = {}
 
     @property
+    def action_deps(self) -> ActionDependencies | None:
+        return self._action_deps
+
+    @property
     def state(self) -> AssistantState:
         return self._state
 

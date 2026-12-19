@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import io
+import logging
 import math
 from collections import deque
 from collections.abc import Callable, Iterable
@@ -41,29 +42,94 @@ class FasterWhisperSTT(SpeechToTextEngine):
         vad_filter: bool = True,
         beam_size: int = 5,
         initial_prompt: str | None = DEFAULT_WHISPER_INITIAL_PROMPT,
+        vad_parameters: dict[str, int] | None = None,
     ) -> None:
         self.model_size = model_size
         self.device = device
         self.compute_type = compute_type
+        self.effective_device = device
+        self.effective_compute_type = compute_type
         self.language = language
         self.vad_filter = vad_filter
         self.beam_size = max(1, int(beam_size))
         self.initial_prompt = initial_prompt
+        self.vad_parameters = vad_parameters or {"min_silence_duration_ms": 400, "speech_pad_ms": 250}
         self._model: Any = None
         self._warmup: Future[Any] | None = None
+
+    def _use_cpu(self) -> None:
+        self.effective_device = "cpu"
+        self.effective_compute_type = "int8"
+        self._model = None
+
+    def _select_device(self) -> None:
+        if self.effective_device == "cpu":
+            return
+        from panda.stt.cuda_runtime import prepare_cuda_runtime
+
+        if self.effective_device == "cuda":
+            prepare_cuda_runtime()
+        if self.effective_device != "auto":
+            return
+        try:
+            prepare_cuda_runtime()
+            import ctranslate2
+
+            if ctranslate2.get_cuda_device_count() > 0:
+                supported = ctranslate2.get_supported_compute_types("cuda")
+                choices = {
+                    "auto": ("float16", "float32"),
+                    "int8": ("int8_float32", "int8_float16", "int8"),
+                }.get(self.compute_type, (self.compute_type,))
+                for compute in choices:
+                    if compute in supported:
+                        self.effective_device = "cuda"
+                        self.effective_compute_type = compute
+                        return
+        except Exception as exc:
+            logging.getLogger(__name__).warning("CUDA indisponível: %s", exc)
+        self._use_cpu()
+
+    def _recover_cuda(self, exc: Exception) -> bool:
+        if self.device != "auto" or self.effective_device != "cuda":
+            return False
+        markers = ("cuda", "cublas", "cudnn", "cufft", "curand", "out of memory", "dll")
+        if not isinstance(exc, MemoryError) and not any(m in str(exc).lower() for m in markers):
+            return False
+        logging.getLogger(__name__).warning("Falha CUDA, usando CPU int8: %s", exc)
+        self._use_cpu()
+        return True
+
+    def _create_model(self, *, local_only: bool = False) -> Any:
+        self._select_device()
+        try:
+            from faster_whisper import WhisperModel
+        except Exception as exc:
+            raise STTUnavailableError(
+                "Biblioteca 'faster-whisper' indisponível. "
+                "Instale com 'pip install faster-whisper' (ou extra '.[voice]')."
+            ) from exc
+
+        options = {"local_files_only": True} if local_only else {}
+        try:
+            return WhisperModel(
+                self.model_size, device=self.effective_device,
+                compute_type=self.effective_compute_type, **options,
+            )
+        except Exception as exc:
+            if not self._recover_cuda(exc):
+                raise
+        return WhisperModel(self.model_size, device="cpu", compute_type="int8", **options)
 
     def warm_up_local(self) -> None:
         """Overlap local model loading with microphone capture on the first turn."""
         if self._model is not None or self._warmup is not None:
             return
         future: Future[Any] = Future()
-        size, device, compute = self.model_size, self.device, self.compute_type
 
         def load() -> None:
             try:
-                from faster_whisper import WhisperModel
-
-                model = WhisperModel(size, device=device, compute_type=compute, local_files_only=True)
+                model = self._create_model(local_only=True)
             except Exception:
                 # On a cache miss, leave downloads and error reporting to normal transcription.
                 model = None
@@ -91,19 +157,9 @@ class FasterWhisperSTT(SpeechToTextEngine):
         if self._model is not None:
             return self._model
         try:
-            from faster_whisper import WhisperModel  # type: ignore[import-not-found]
-        except Exception as exc:
-            raise STTUnavailableError(
-                "Biblioteca 'faster-whisper' não está instalada. "
-                "Instale com 'pip install faster-whisper' (ou extra '.[voice]') para usar reconhecimento de voz."
-            ) from exc
-
-        try:
-            self._model = WhisperModel(
-                self.model_size,
-                device=self.device,
-                compute_type=self.compute_type,
-            )
+            self._model = self._create_model()
+        except STTUnavailableError:
+            raise
         except Exception as exc:
             raise STTUnavailableError(
                 f"Falha ao carregar modelo Whisper '{self.model_size}': {exc}"
@@ -120,10 +176,23 @@ class FasterWhisperSTT(SpeechToTextEngine):
                 confidence=None,
             )
 
-        model = self._load_model()
-        wav_stream = io.BytesIO(audio.to_wav_bytes())
-
         try:
+            return self._transcribe_once(audio)
+        except STTUnavailableError as exc:
+            if not self._recover_cuda(exc.__cause__ or exc):
+                raise
+        # Recria o stream e descarta segmentos parciais da tentativa na GPU.
+        return self._transcribe_once(audio)
+
+    def _transcribe_once(self, audio: AudioResult) -> TranscriptionResult:
+        model = self._load_model()
+        try:
+            if audio.wav_bytes is None and audio.sample_rate == 16000 and audio.channels == 1:
+                import numpy as np
+
+                source = np.frombuffer(audio.pcm_bytes, dtype="<i2").astype(np.float32) / 32768.0
+            else:
+                source = io.BytesIO(audio.to_wav_bytes())
             transcribe_kwargs: dict[str, Any] = {
                 "language": self.language,
                 "vad_filter": self.vad_filter,
@@ -145,15 +214,12 @@ class FasterWhisperSTT(SpeechToTextEngine):
             if self.initial_prompt:
                 extra_opts["initial_prompt"] = self.initial_prompt
             if self.vad_filter:
-                extra_opts["vad_parameters"] = {
-                    "min_silence_duration_ms": 400,
-                    "speech_pad_ms": 250,
-                }
+                extra_opts["vad_parameters"] = dict(self.vad_parameters)
             for key, val in extra_opts.items():
                 if has_varkw or key in params:
                     transcribe_kwargs[key] = val
 
-            segments_iter, info = model.transcribe(wav_stream, **transcribe_kwargs)
+            segments_iter, info = model.transcribe(source, **transcribe_kwargs)
             segments_list: list[dict[str, Any]] = []
             texts: list[str] = []
             logprobs: list[float] = []

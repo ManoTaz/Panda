@@ -94,7 +94,7 @@ class OllamaInterpreter(CommandInterpreter):
     def __init__(
         self,
         base_url: str = "http://127.0.0.1:11434",
-        model: str = "qwen2.5:7b",
+        model: str = "gemma4:12b",
         timeout_s: float = 30.0,
         client: httpx.Client | None = None,
         transport: httpx.BaseTransport | None = None,
@@ -214,6 +214,11 @@ class OllamaInterpreter(CommandInterpreter):
                     code="invalid_tool_calls",
                     message=f"Falha ao interpretar tool_calls do modelo: {exc}",
                     raw_output=json.dumps(raw_tool_calls, ensure_ascii=False),
+                )
+            if len(calls) == 1 and calls[0].name == "clarification":
+                # Gemma may emit a question as a native call. Suggested names are unverified.
+                return self._interpret_structured_dict(
+                    {**calls[0].arguments, "kind": "clarification", "options": []}, content
                 )
             return ExecuteActions(
                 calls=calls,

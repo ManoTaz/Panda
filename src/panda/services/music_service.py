@@ -15,6 +15,7 @@ from typing import Any, Callable, Literal, Sequence
 from urllib.parse import quote, urlsplit
 
 import mutagen
+from panda.services.spotify_oauth import SpotifyOAuthError
 from pydantic import BaseModel, Field
 
 from panda.registry.schema import ActionResult
@@ -499,7 +500,7 @@ class SpotifyDesktopService:
         except Exception as exc:
             logger.debug("Não foi possível focar a janela do Spotify agora: %s", exc)
 
-    def play_query(self, query: str) -> ActionResult:
+    def play_query(self, query: str, *, playlist: bool = False) -> ActionResult:
         """Open a Spotify Desktop search or direct URI safely without shell=True."""
         try:
             uri, is_direct = self.build_uri(query)
@@ -510,11 +511,20 @@ class SpotifyDesktopService:
                 message=str(exc),
             )
 
+        playlist = playlist or uri.startswith("spotify:playlist:")
+        if playlist and is_direct and not uri.startswith("spotify:playlist:"):
+            return ActionResult(success=False, error_code="invalid_playlist", message="Informe um link de playlist.")
         exe_path = self.find_executable()
 
-        if not is_direct and self._oauth_client is not None and self._oauth_client.is_connected():
+        def play():
+            if playlist:
+                return self._oauth_client.search_and_play(uri if is_direct else query, playlist=True)
+            return self._oauth_client.search_and_play(query)
+
+        reason = "Conecte o Spotify em Preferências para reproduzir músicas."
+        if (playlist or not is_direct) and self._oauth_client is not None and self._oauth_client.is_connected():
             try:
-                label, played_uri = self._oauth_client.search_and_play(query)
+                label, played_uri = play()
                 return ActionResult(
                     success=True,
                     message=f"Tocando '{label}' no Spotify.",
@@ -528,6 +538,7 @@ class SpotifyDesktopService:
                 )
             except Exception as exc:
                 err_text = str(exc)
+                reason = err_text if isinstance(exc, SpotifyOAuthError) else "Falha na comunicação com o Spotify."
                 if "Nenhum dispositivo Spotify ativo" in err_text and exe_path is not None:
                     try:
                         if self._launcher is not None:
@@ -535,7 +546,7 @@ class SpotifyDesktopService:
                         else:
                             subprocess.Popen([str(exe_path)], shell=False)
                         time.sleep(2.5)
-                        label, played_uri = self._oauth_client.search_and_play(query)
+                        label, played_uri = play()
                         return ActionResult(
                             success=True,
                             message=f"Tocando '{label}' no Spotify.",
@@ -548,21 +559,30 @@ class SpotifyDesktopService:
                             },
                         )
                     except Exception as retry_exc:
-                        logger.warning("Fallback para URI após falha no Spotify Web API: %s", retry_exc)
-                else:
-                    logger.warning("Fallback para URI após falha no Spotify Web API: %s", exc)
+                        if isinstance(retry_exc, SpotifyOAuthError):
+                            reason = str(retry_exc)
+
+        if playlist:
+            return ActionResult(success=False, error_code="spotify_playlist_failed", message=reason)
 
         launched_via = ""
 
         try:
-            if exe_path is not None:
+            if not is_direct and (self._uri_opener or (sys.platform == "win32" and not self._launcher)):
+                try:
+                    (self._uri_opener or os.startfile)(uri)
+                    launched_via = "protocol_handler"
+                except OSError:
+                    if exe_path is None:
+                        raise
+            if not launched_via and exe_path is not None:
                 cmd = [str(exe_path), uri]
                 if self._launcher is not None:
                     self._launcher(cmd)
                 else:
                     subprocess.Popen(cmd, shell=False)
                 launched_via = str(exe_path)
-            else:
+            elif not launched_via:
                 if self._uri_opener is not None:
                     self._uri_opener(uri)
                 elif sys.platform == "win32":
@@ -586,10 +606,7 @@ class SpotifyDesktopService:
         if is_direct:
             msg = f"Abrindo '{query}' diretamente no Spotify Desktop."
         else:
-            msg = (
-                f"Abrindo a busca por '{query}' no Spotify Desktop. "
-                "(Nota: sem API OAuth da Web API, o Spotify Desktop abre a busca sem iniciar a faixa automaticamente.)"
-            )
+            msg = f"Enviei a busca por '{query}' ao Spotify, mas não iniciei a reprodução. {reason}"
 
         return ActionResult(
             success=True,

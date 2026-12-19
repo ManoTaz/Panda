@@ -21,6 +21,8 @@ python -m PyInstaller `
     --collect-all sounddevice `
     --collect-all _sounddevice_data `
     --collect-submodules ctranslate2 `
+    --collect-binaries ctranslate2 `
+    --collect-binaries nvidia.cublas `
     --hidden-import win32com.client `
     --hidden-import win32api `
     --hidden-import win32gui `
