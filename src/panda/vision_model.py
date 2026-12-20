@@ -8,6 +8,7 @@ import httpx
 from PIL import Image
 
 from panda.ai.ollama_client import OllamaInterpreter
+from panda.ai.personality import style
 
 _SYSTEM = (
     "Responda à pergunta em português brasileiro, de forma breve, usando somente "
@@ -40,7 +41,7 @@ def _post(client: httpx.Client, url: str, payload: dict) -> dict:
 
 
 def analyze(interpreter: OllamaInterpreter, question: str, images: list[Image.Image],
-            text: str = "", *, research: bool = False, schema: dict | None = None) -> str:
+            text: str = "", *, research: bool = False, schema: dict | None = None, profile: str = "") -> str:
     """Send visual evidence only after confirming a local model and endpoint."""
     if not images and not text.strip():
         return "NEED_REGION"
@@ -73,7 +74,7 @@ def analyze(interpreter: OllamaInterpreter, question: str, images: list[Image.Im
                 user["images"] = [_encode(image, side) for image in images]
             result = _post(client, str(url.join("/api/chat")), {
                 "model": model, "stream": False, "think": False,
-                "messages": [{"role": "system", "content": _SYSTEM}, user],
+                "messages": [{"role": "system", "content": (style(profile) + "\n" if profile else "") + _SYSTEM}, user],
                 **({"format": schema} if schema else {}),
                 "options": {"temperature": 0, "num_predict": 1600 if schema else (768 if research else 384)},
             })

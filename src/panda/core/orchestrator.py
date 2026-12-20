@@ -31,6 +31,7 @@ from panda.documents import save_document
 from panda.audio.base import AudioCaptureBackend, AudioCaptureError
 from panda.audio.capture import create_audio_capture
 from panda.ai.personality import load_personality
+from panda.ai.conversation import smart_dictation, spoken, voice_request
 from panda import writing, writing_input, verification
 from panda.audio.wake_word import normalize_phrase
 from panda.config import PandaConfig, load_effective_config
@@ -164,7 +165,15 @@ def _session_turn(method):
         self._turn.session = self._session
         self._turn.private = self._session is not None and self._private_session
         try:
+            self._turn.visual = False
             result = method(self, *args, **kwargs)
+            if result.status != "silence":
+                if not self._turn.visual:
+                    self._vision.clear()
+                self._recent_reply = None
+                if (result.status in {"reply", "success"} and result.message and not self.dictating
+                        and not self._cancelled() and (result.sources or result.history_id or result.actions_executed)):
+                    self._recent_reply = (time.monotonic() + 90, result.message[:18000], result.sources)
             if self.conversation_active and result.status != "silence":
                 self._last_activity = time.monotonic()
             return result
@@ -244,12 +253,14 @@ class PandaOrchestrator:
         self._session: threading.Event | None = None
         self._dictation_target = None
         self._dictation_started = False
+        self.smart_dictating = False
         self._capture_cancel = threading.Event()
         self._writing_cancel = threading.Event()
         self._last_insertion = None
         self.on_writing_preview: Callable[[str], None] | None = None
         self.vision_capture: Callable | None = None
         self._vision = VisionSession()
+        self._recent_reply = None
         self._turn = threading.local()
         self._private_session = False
         self._last_activity = 0.0
@@ -281,6 +292,7 @@ class PandaOrchestrator:
         self.cancel_vision()
         self._dictation_target = None
         self._dictation_started = False
+        self.smart_dictating = False
         if self._session is None:
             return
         self._session.set()
@@ -293,6 +305,7 @@ class PandaOrchestrator:
     def cancel_vision(self) -> None:
         self._last_insertion = None
         self._vision.clear()
+        self._recent_reply = None
 
     def _finish_dictation(self, message: str, speak: bool) -> PipelineResult:
         if self._cancelled():
@@ -710,6 +723,14 @@ class PandaOrchestrator:
             if self._cancelled():
                 return self._stopped()
             try:
+                if self.smart_dictating:
+                    self._set_state(AssistantState.INTERPRETING)
+                    cleaned = smart_dictation(self.interpreter, cleaned)
+                    if self._cancelled() or not self.dictating:
+                        return self._stopped()
+                    if not cleaned:
+                        self._set_state(AssistantState.IDLE)
+                        return PipelineResult(state=self.state, status="silence", message="")
                 value = (" " if self._dictation_started else "") + cleaned
                 desktop_input.send_input(desktop_input.InputRequest("type", value), target)
                 self._dictation_started = True
@@ -802,6 +823,29 @@ class PandaOrchestrator:
 
         command = re.sub(r"^(?:(?:ei|ok)\s+)?panda[,\s]+", "", cleaned, flags=re.I)
         if self._pending_clarification is None:
+            if (mode in {"leia tudo", "le tudo", "leia a resposta toda", "leia a resposta completa"}
+                    and self._recent_reply and self._recent_reply[0] > time.monotonic()):
+                _, message, links = self._recent_reply
+                self._set_state(AssistantState.RESPONDING)
+                self._speak_safely(spoken(message, full=True), speak=speak)
+                self._set_state(AssistantState.IDLE)
+                return PipelineResult(state=self.state, status="reply", transcript=transcript,
+                                      message=message, sources=links)
+            if (mode in {"resume isso", "resuma isso", "so me fala os nomes", "so os nomes",
+                         "me explica de um jeito mais simples", "me da mais detalhes"}
+                    and self._recent_reply and self._recent_reply[0] > time.monotonic()
+                    and isinstance(self.interpreter, OllamaInterpreter) and self.interpreter.is_local()):
+                from panda.vision_model import analyze
+                _, evidence, links = self._recent_reply
+                self._set_state(AssistantState.INTERPRETING)
+                try:
+                    text = analyze(self.interpreter, cleaned, [], evidence, research=True,
+                                   profile=load_personality(self.config.data_dir))
+                except RuntimeError as exc:
+                    return self._research_reply(str(exc), speak)
+                if text == "NEED_REGION":
+                    text = "A resposta anterior não tem informação suficiente para isso."
+                return self._research_reply(text, speak, transcript=transcript, sources=links)
             check = verification.parse(command)
             if check is not None:
                 self._set_state(AssistantState.VISION)
@@ -817,16 +861,24 @@ class PandaOrchestrator:
         dictate = mode in {"modo ditado", "iniciar ditado", "iniciar o ditado", "ative o modo ditado",
                            "ativar modo ditado", "ativar o modo ditado", "comecar o ditado", "comecar ditado",
                            "ativa o modo ditado", "inicie o ditado", "iniciar modo ditado"}
+        variant = re.fullmatch(
+            r"(?:(?:inici[ae]r?|ativ[ae]r?|comecar) (?:o )?)?(?:modo )?ditado (inteligente|literal)", mode)
+        smart = bool(variant and variant[1] == "inteligente")
+        dictate = dictate or bool(variant)
         if (request or dictate) and self._pending_clarification is None:
+            if smart and (not isinstance(self.interpreter, OllamaInterpreter) or not self.interpreter.is_local()):
+                return self._research_reply("Escolha um modelo local para o ditado inteligente.", speak)
             target = desktop_input.active_target()
             if not target:
                 return self._research_reply("Deixe a janela de destino em foco e faça o pedido por voz.", speak)
             kind, value = ("dictate", "") if dictate else (request.kind, request.value)
             label = {"type": f"digitar {len(value)} caracteres", "shortcut": f"pressionar {value}",
                      "dictate": "iniciar o ditado"}[kind]
+            if smart:
+                label = "iniciar o ditado inteligente"
             prompt = f"Posso {label} em {target[2][:90]}? Mantenha a janela em foco."
             pending = self.confirmation_gate.create(
-                action_name="entrada_teclado", arguments={"kind": kind, "value": value, "target": target},
+                action_name="entrada_teclado", arguments={"kind": kind, "value": value, "target": target, "smart": smart},
                 prompt=prompt, safety_level=SafetyLevel.MODERATE, source=source)
             self._set_state(AssistantState.AWAITING_CONFIRMATION)
             self._speak_safely(prompt, speak=speak)
@@ -836,7 +888,8 @@ class PandaOrchestrator:
             return self._research_reply("Diga uma tecla ou uma combinação por vez, como Control mais S.", speak)
         browser_query = None
         pending_topic = self._pending_clarification
-        search = research.parse_query(cleaned)
+        routed = voice_request(cleaned) if source == "voice" else cleaned
+        search = research.parse_query(routed)
         if (not search and not pending_topic and getattr(self._turn, "question", False)
                 and self.config.followup_context):
             turns = self.context_window.get_recent_turns()
@@ -880,9 +933,11 @@ class PandaOrchestrator:
             if request is not None:
                 self._set_state(AssistantState.VISION)
                 try:
+                    self._turn.visual = True
                     answer = self._vision.run(
                         request, cleaned, self.interpreter, self.vision_capture,
                         self.conversation_active, self._cancelled,
+                        profile=load_personality(self.config.data_dir) if not request.verbatim else "",
                     )
                     if self._cancelled():
                         return self._stopped()
@@ -899,7 +954,7 @@ class PandaOrchestrator:
         # 3. Handle pending clarification
         clarification_notes: list[str] = []
         raw_input_for_history = cleaned
-        interpret_text = cleaned
+        interpret_text = routed or cleaned
         effective_source = source
 
         if self._pending_clarification is not None:
@@ -988,7 +1043,7 @@ class PandaOrchestrator:
                 )
             )
             self._set_state(AssistantState.RESPONDING)
-            self._speak_safely(interpretation.message, speak=speak)
+            self._speak_safely(spoken(interpretation.message), speak=speak)
             self._set_state(AssistantState.IDLE)
             return PipelineResult(
                 state=AssistantState.IDLE,
@@ -1190,7 +1245,7 @@ class PandaOrchestrator:
         if self._cancelled():
             return self._stopped()
         self._set_state(AssistantState.RESPONDING)
-        self._speak_safely(message, speak=speak)
+        self._speak_safely(spoken(message) if sources else message, speak=speak)
         self._set_state(AssistantState.IDLE)
         return PipelineResult(state=self.state, status=status, message=message,
                               transcript=transcript, sources=list(sources))
@@ -1399,8 +1454,10 @@ class PandaOrchestrator:
                     return self._research_reply("A janela mudou. Ditado cancelado.", speak)
                 self.start_conversation()
                 self._dictation_target = args["target"]
+                self.smart_dictating = args.get("smart", False)
                 self._private_session = True
-                return self._research_reply("Ditado ativo. Diga parar ditado para terminar.", speak)
+                notice = "Ditado inteligente ativo." if self.smart_dictating else "Ditado ativo."
+                return self._research_reply(notice + " Diga parar ditado para terminar.", speak)
             try:
                 desktop_input.send_input(desktop_input.InputRequest(args["kind"], args["value"]), args["target"])
             except RuntimeError as exc:
@@ -1932,7 +1989,7 @@ class PandaOrchestrator:
         )
 
         self._set_state(AssistantState.RESPONDING)
-        self._speak_safely(final_message, speak=speak)
+        self._speak_safely(spoken(final_message) if inspections else final_message, speak=speak)
         self._set_state(AssistantState.IDLE)
 
         return PipelineResult(

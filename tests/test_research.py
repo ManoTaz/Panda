@@ -241,3 +241,19 @@ def test_blocked_link_preserves_partial_summary_for_approved_ocr(app, articles):
     assert vision.analyze.call_args.args[2:] == ([], "Resultados da busca")
     assert app.confirmation_gate.get_active() is None
     httpx.Client.post.assert_not_called()
+
+
+def test_spoken_search_and_short_followup(app, monkeypatch):
+    answer = "Uma resposta útil [1]. " + "Mais conteúdo. " * 45
+    search = Mock(return_value=research.SearchResult(answer, [("Site", "https://example.org")]))
+    monkeypatch.setattr(research, "search", search)
+    text = "Então, você pode pesquisar pra mim sobre Python?"
+    result = app.process_text(text, source="voice")
+    assert result.transcript == text
+    assert search.call_args.args[0] == "Python"
+    assert result.message == answer
+    said = app.tts_engine.speak.call_args.args[0]
+    assert "[1]" not in said and len(said) < 430
+    app.process_text("Leia tudo")
+    assert len(app.tts_engine.speak.call_args.args[0]) > 430
+    search.assert_called_once()

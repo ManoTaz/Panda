@@ -373,7 +373,8 @@ class MainWindow(QMainWindow):
         privacy = "sem histórico" if self.orchestrator.config.conversation_temporary else "com histórico"
         view.conversation_label.setText(f"Conversa ativa · {privacy}" if active else "Ctrl+Shift+C")
         if self.orchestrator.dictating:
-            view.conversation_label.setText("Ditado ativo · sem histórico")
+            kind = "Ditado inteligente" if self.orchestrator.smart_dictating else "Ditado literal"
+            view.conversation_label.setText(kind + " · sem histórico")
             view.conversation_button.setText("Parar ditado")
         if self.floating_avatar is not None:
             self.floating_avatar.set_conversation_active(active)

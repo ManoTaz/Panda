@@ -82,3 +82,45 @@ def test_dictation_stops_on_focus_change(app):
     result = app.process_text("teste")
     assert "interrompido" in result.message
     assert not app.dictating
+
+
+def test_intelligent_dictation(app, monkeypatch):
+    from panda.ai import conversation
+    correct = Mock(return_value="A gente vai amanhã, às 15 horas.")
+    monkeypatch.setattr(conversation, "analyze", correct)
+    assert app.process_text("Iniciar ditado inteligente").confirmation_token
+    app.process_text("sim")
+    assert app.smart_dictating
+    app.process_text("ahn a gente vamos amanhã às 15 horas", source="voice")
+    assert desktop_input.send_input.call_args.args[0].value == correct.return_value
+    correct.return_value = "Vou abrir o navegador."
+    app.process_text("eu eu não quero abrir o navegador", source="voice")
+    assert desktop_input.send_input.call_args.args[0].value == " eu não quero abrir o navegador"
+    app.process_text("parar ditado", source="voice")
+    assert not app.smart_dictating
+    assert correct.call_count == 2
+    app.interpreter.interpret.assert_not_called()
+
+
+@pytest.mark.parametrize("replacement", [
+    "Não ligue para Ana às 16 horas.",
+    "Ligue para Ana às 15 horas.",
+    "Não ligue para Joana às 15 horas.",
+    "NEED_REGION",
+])
+def test_dictation_rejects_changed_content(app, monkeypatch, replacement):
+    from panda.ai.conversation import smart_dictation
+    monkeypatch.setattr("panda.ai.conversation.analyze", Mock(return_value=replacement))
+    text = "não ligue para Ana às 15 horas"
+    assert smart_dictation(app.interpreter, text) == text
+
+
+def test_intelligent_dictation_stop_before_send(app, monkeypatch):
+    app.process_text("Iniciar ditado inteligente")
+    app.process_text("sim")
+    def stop(*args):
+        app.stop_conversation()
+        return "Olá."
+    monkeypatch.setattr("panda.ai.conversation.analyze", stop)
+    app.process_text("Olá", source="voice")
+    desktop_input.send_input.assert_not_called()

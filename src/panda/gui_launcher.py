@@ -16,6 +16,14 @@ def _ensure_stdio() -> None:
 
 def main() -> int:
     _ensure_stdio()
+    if sys.argv[1:] == ["--conversation-self-test"]:
+        from panda.ai.conversation import spoken, voice_request
+        from panda.vision import VisionSession
+        req = VisionSession().route("leia a minha tela e me diz quem esta no lobby do discord", False)
+        ok = (req and req.focused and req.spatial and not req.verbatim
+              and spoken("Resumo [1].") == "Resumo."
+              and voice_request("Então, você pode pesquisar Python?") == "pesquisar Python?")
+        return 0 if ok else 15
     if sys.argv[1:] == ["--reliability-self-test"]:
         from panda import writing, verification
         for verb in ("Deixa", "Deixe"):

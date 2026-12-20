@@ -121,6 +121,39 @@ def test_no_remote_or_cancelled_data(app):
 
 def test_cancel_during_analysis(app):
     from panda.vision import analyze
-    analyze.side_effect = lambda *_: app.cancel_vision() or "Resposta tardia"
+    analyze.side_effect = lambda *_, **kw: app.cancel_vision() or "Resposta tardia"
     assert app.process_text("Analise minha tela").status == "cancelled"
     app.tts_engine.speak.assert_not_called()
+
+
+def test_lobby_spoken_answer_uses_structure(app):
+    from panda.vision import analyze, extract_text
+    question = 'Leia a minha tela e me diz o nome das pessoas que estão na sala "Lobby" do Discord'
+    extract_text.return_value = ("Eventos e chat " * 60 + "Lobby\nBlackburn\nTaz\nJogos\nAna", True)
+    analyze.return_value = '{"display":"Blackburn e Taz","speech":"No Lobby estão Blackburn e Taz.","need_region":false}'
+    result = app.process_text(question, source="voice")
+    assert result.transcript == question and result.message == "Blackburn e Taz"
+    assert analyze.call_args.args[2] and "Jogos" in analyze.call_args.args[3]
+    app.tts_engine.speak.assert_called_once_with("No Lobby estão Blackburn e Taz.")
+    app.process_text("Leia tudo")
+    app.vision_capture.assert_called_once()
+    analyze.assert_called_once()
+    app.interpreter.interpret.assert_not_called()
+
+
+def test_focused_ocr_retries_region_only_once(app):
+    from panda.vision import analyze
+    analyze.side_effect = ["NEED_REGION", '{"need_region":false,"display":"42","speech":"Quarenta e dois."}']
+    assert app.process_text("Leia a tela e me diga qual é o preço.").message == "42"
+    assert not analyze.call_args.args[2]
+    assert [c.args[0] for c in app.vision_capture.call_args_list] == ["screen", "region"]
+
+
+def test_long_raw_ocr_explicit_full_read(app):
+    from panda.vision import extract_text
+    text = "Exemplo de transcrição. " * 40
+    extract_text.return_value = (text, True)
+    assert app.process_text("Leia a tela.").message == text
+    app.process_text("Leia tudo.")
+    app.tts_engine.speak.assert_called_with(text)
+    app.vision_capture.assert_called_once()

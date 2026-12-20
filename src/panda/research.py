@@ -301,7 +301,7 @@ def search(query: str, endpoint: str, interpreter, cancelled, *, deep=False, lin
     )
     if isinstance(interpreter, OllamaInterpreter) and interpreter.is_local() and not cancelled():
         try:
-            answer = analyze(interpreter, "Resuma os resultados da busca a seguir. Cite apenas "
+            answer = analyze(interpreter, "Responda primeiro com a conclusão útil em uma ou duas frases curtas, depois detalhe o que for relevante. Cite apenas "
                              "os números das fontes, sem URLs. Avise se os dados forem parciais. "
                              f"Busca: {query}", [], evidence)
             from panda.pages import references_valid
