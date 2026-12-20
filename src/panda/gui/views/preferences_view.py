@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 from panda.core.orchestrator import PandaOrchestrator
 from panda.services.spotify_oauth import SpotifyOAuthClient
 from panda.storage.repositories import SettingsRepo
+from panda.research import DEFAULT_URL, validate_endpoint
 
 
 class _SpotifyAuthThread(QThread):
@@ -87,6 +88,10 @@ class PreferencesView(QWidget):
         self.search_engine_combo = QComboBox()
         self.search_engine_combo.addItems(["google", "duckduckgo", "bing", "youtube"])
         form.addRow("Mecanismo de Busca:", self.search_engine_combo)
+        self.searxng_url = QLineEdit()
+        self.searxng_url.setPlaceholderText(DEFAULT_URL)
+        self.searxng_url.setToolTip("Para pesquisar e responder sem abrir o navegador. Requer a API JSON.")
+        form.addRow("Pesquisa com SearXNG:", self.searxng_url)
 
         self.music_service_combo = QComboBox()
         self.music_service_combo.addItems(["spotify", "local"])
@@ -203,6 +208,7 @@ class PreferencesView(QWidget):
             self.music_dirs_list.takeItem(row)
 
     def load_preferences(self) -> None:
+        self.searxng_url.setText(self._settings_repo.get("searxng_url", DEFAULT_URL))
         prefs = self._settings_repo.get_preferences()
         self.browser_combo.setCurrentText(str(prefs.get("default_browser", "system")))
 
@@ -279,6 +285,11 @@ class PreferencesView(QWidget):
         self._set_feedback(f"Falha ao conectar Spotify: {err}", "error")
 
     def save_preferences(self) -> bool:
+        try:
+            endpoint = validate_endpoint(self.searxng_url.text().strip() or DEFAULT_URL)
+        except ValueError as exc:
+            self._set_feedback(str(exc), "error")
+            return False
         browser = self.browser_combo.currentText().strip() or "system"
         search_engine = self.search_engine_combo.currentText().strip() or "google"
         music_service = self.music_service_combo.currentText().strip() or "spotify"
@@ -297,6 +308,7 @@ class PreferencesView(QWidget):
         self._settings_repo.set_many(
             {
                 "default_browser": browser,
+                "searxng_url": endpoint,
                 "default_search_engine": search_engine,
                 "default_music_service": music_service,
                 "local_music_dirs": music_dirs,

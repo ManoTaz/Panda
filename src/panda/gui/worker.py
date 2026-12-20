@@ -19,6 +19,7 @@ class PipelineWorker(QObject):
     result_ready = Signal(object)
     error_occurred = Signal(str)
     busy_changed = Signal(bool)
+    writing_preview = Signal(str)
 
     _execute_text_sig = Signal(str, str, bool)
     _execute_voice_sig = Signal(bool, bool, object)
@@ -38,6 +39,7 @@ class PipelineWorker(QObject):
         self._execute_confirm_sig.connect(self._on_run_confirm)
 
         self._orchestrator.set_state_listener(self._forward_state)
+        self._orchestrator.on_writing_preview = self.writing_preview.emit
 
     def start(self) -> None:
         """Inicia a thread dedicada do worker se ainda não estiver ativa."""
@@ -136,6 +138,7 @@ class PipelineWorker(QObject):
     def shutdown(self, timeout_ms: int = 3000) -> None:
         """Encerra o worker e aguarda a finalização segura da QThread."""
         try:
+            self._orchestrator.on_writing_preview = None
             self._orchestrator.set_state_listener(None)
         except Exception:
             pass

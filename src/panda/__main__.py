@@ -32,6 +32,9 @@ def build_orchestrator(
     """Bootstrap SQLite, repositories, registry, actions, and PandaOrchestrator."""
     base_config = PandaConfig(data_dir=data_dir) if data_dir is not None else PandaConfig()
     setup_logging(base_config.data_dir)
+    if data_dir is not None:
+        from panda.ai.personality import load_personality
+        load_personality(base_config.data_dir)
 
     db = DatabaseManager(base_config.db_path)
     db.initialize()

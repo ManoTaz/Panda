@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 from panda.ai.base import InterpretationContext
+from panda.ai.personality import style
 
 
 def build_system_prompt(ctx: InterpretationContext) -> str:
@@ -27,6 +28,13 @@ def build_system_prompt(ctx: InterpretationContext) -> str:
         else "{}"
     )
 
+    followup = (
+        'Evite ofertas genéricas no final. Só se precisar de uma resposta do usuário, '
+        'termine com uma pergunta direta e use {"kind":"reply","message":"...?",'
+        '"expects_reply":true}. Para citações ou retórica use expects_reply false. '
+        'Uma resposta curta continua o assunto, sem autorizar ações anteriores.'
+    )
+    profile = style(ctx.personality)
     if ctx.limited_catalog is not None:
         tools = ctx.limited_catalog
         lines = [
@@ -67,10 +75,13 @@ def build_system_prompt(ctx: InterpretationContext) -> str:
             lines.append(f"Rotinas: {routines_summary}")
         if ctx.conversation_active:
             lines.append("Continue a conversa sem repetir ações. Consulte de novo para dados atuais.")
+        if profile:
+            lines.insert(1, profile)
+        lines.append(followup)
         return "\n".join(lines)
 
     lines = [
-        "Você é o Panda, um assistente de voz desktop local em português brasileiro (pt-BR) para Windows.",
+        "Você é a Panda, uma assistente de voz desktop local em português brasileiro (pt-BR) para Windows.",
         "Converse e explique em linguagem natural. Para agir ou consultar o computador, selecione somente funções registradas (tools) com argumentos válidos.",
         "",
         "REGRAS OBRIGATÓRIAS:",
@@ -97,7 +108,7 @@ def build_system_prompt(ctx: InterpretationContext) -> str:
         "Exemplo de uso de preferência e contexto:",
         '- "Toque minha playlist Treino" -> play_music(query="Treino", service="spotify", playlist=true). Preserve o nome da lista. Se faltar o nome, pergunte qual playlist.',
         '- "Coloca Everlong pra tocar aí" -> chame play_music(query="Everlong") usando o serviço padrão (sem exigir que o usuário diga o nome do app/serviço).',
-        '- "Pesquisa previsão do tempo" -> chame search_web(query="previsão do tempo") usando o mecanismo padrão.',
+        'Não abra sites ou aplicativos para substituir uma pesquisa. Para buscar, oriente a dizer "Pesquise" e o assunto.',
         '- "Aumenta o volume dele" / "Fecha ele" -> resolva "ele/dele" usando o aplicativo ou entidade mais recente do contexto.',
         "",
         "ENTIDADES RECENTES DO CONTEXTO:",
@@ -122,6 +133,9 @@ def build_system_prompt(ctx: InterpretationContext) -> str:
         for note in ctx.clarification_history:
             lines.append(f"- {note}")
 
+    if profile:
+        lines.insert(1, profile)
+    lines.append(followup)
     return "\n".join(lines)
 
 
@@ -164,6 +178,8 @@ def build_inspection_messages(ctx: InterpretationContext, results: list[dict]) -
             "message": str(item.get("message", ""))[:400],
             "data": item.get("data") if len(data) <= 1600 else data[:1600] + "… [truncado]",
         })
+    if ctx.personality:
+        instructions = style(ctx.personality) + "\n" + instructions
     question = {"pergunta": ctx.user_text[:800], "resultados": observations,
                 "resultados_omitidos": max(0, len(results) - len(observations))}
     return [

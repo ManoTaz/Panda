@@ -290,3 +290,118 @@ def test_conversation_settings_round_trip(window, tmp_path):
     view.conversation_roots.clear()
     view.load_from_config()
     assert view.conversation_roots.toPlainText() == str(tmp_path)
+
+
+@pytest.mark.parametrize("context", [True, False])
+def test_spontaneous_question(window, context):
+    orch = window.orchestrator
+    orch.config.followup_context = context
+    orch.config.followup_limit = 1
+    orch.audio_capture.capture_utterance.return_value = AudioResult()
+    orch.stt_engine = MockSTTEngine(["Sim, uma de frango."])
+    orch.interpreter = Mock()
+    orch.interpreter.interpret.side_effect = [
+        DirectReply(message="Carne e molho.\nQuer uma versão diferente?"),
+        DirectReply(message="Para quantas pessoas?", expects_reply=True),
+    ]
+    window._submit_wake_command("Quais ingredientes preciso para fazer estrogonofe?")
+    wait_for(lambda: orch.interpreter.interpret.call_count == 2 and not window.wake_listener._paused)
+    ctx = orch.interpreter.interpret.call_args.args[0]
+    assert bool(ctx.recent_turns) is context
+    assert "frango" in ctx.user_text
+    assert orch.audio_capture.capture_utterance.call_args.kwargs["start_timeout_s"] == 10
+    assert not window._next_turn.isActive()
+
+
+@pytest.mark.parametrize("answer", ["Não, obrigado.", ""])
+def test_end_question(window, answer):
+    orch = window.orchestrator
+    orch.audio_capture.capture_utterance.return_value = AudioResult()
+    orch.stt_engine = MockSTTEngine([answer])
+    orch.interpreter = Mock()
+    orch.interpreter.interpret.return_value = DirectReply(message="Quer mais detalhes?")
+    window._submit_wake_command("Me explique o universo")
+    wait_for(lambda: orch.audio_capture.capture_utterance.called and not window.wake_listener._paused)
+    orch.interpreter.interpret.assert_called_once()
+    assert not window._next_turn.isActive()
+
+
+@pytest.mark.parametrize("msg,flag", [("Quer ajuda?", False), ("Quem diria?", None),
+                                      ('Ele perguntou: "Quer ajuda?"', None), ("Sim.", True)])
+def test_question_filter(msg, flag):
+    from panda.core.orchestrator import expects_answer
+    assert not expects_answer(DirectReply(message=msg, expects_reply=flag))
+
+
+def test_recipe_followup_and_save(window, monkeypatch):
+    from panda import research
+    orch = window.orchestrator
+    orch.audio_capture.capture_utterance.return_value = AudioResult()
+    orch.stt_engine = MockSTTEngine(["Sim, uma de frango.", "Sim"])
+    orch.interpreter = Mock()
+    orch.interpreter.interpret.return_value = DirectReply(
+        message="Ingredientes.\nDeseja que eu procure alguma receita específica ou ajude com mais alguma coisa?")
+    draft = research.Draft(title="Frango", summary="Prato cremoso.", ingredients=["Frango"], steps=["Cozinhe."])
+    search = Mock(return_value=research.SearchResult(
+        draft.summary, [("Fonte", "https://example.org")], draft=draft))
+    monkeypatch.setattr(research, "search", search)
+    window._submit_wake_command("Quais ingredientes eu preciso para fazer estrogonofe?")
+    wait_for(lambda: orch.audio_capture.capture_utterance.call_count == 2 and not window.wake_listener._paused)
+    assert search.call_args.args[0] == "estrogonofe de frango"
+    assert len(list((orch.config.data_dir / "Documentos").glob("*.md"))) == 1
+
+
+def test_opt_out_and_keyboard(window):
+    from panda.ai.ollama_client import OllamaInterpreter
+    reply = OllamaInterpreter._interpret_structured_dict(
+        {"kind": "reply", "message": "Frango ou carne?", "expects_reply": True}, "")
+    assert reply.expects_reply
+    orch = window.orchestrator
+    orch.interpreter = Mock()
+    orch.interpreter.interpret.return_value = reply
+    for source in ("voice", "text"):
+        orch.config.followup_enabled = source != "voice"
+        result = orch.process_text("Quero estrogonofe", source=source, speak=False)
+        window._on_pipeline_result(result)
+        assert window._followup_request is None
+
+
+def test_late_speech_keeps_recording(monkeypatch):
+    from unittest.mock import MagicMock
+    from panda.audio import capture
+    backend = capture.SoundDeviceCapture()
+    backend.cancel_event = threading.Event()
+    sd = MagicMock()
+    stream = sd.InputStream.return_value.__enter__.return_value
+    stream.read.side_effect = [(b"\x00\x00" * 100, False), (b"\x00\x10" * 100, False),
+                               (b"\x00\x10" * 100, False)]
+    monkeypatch.setattr(backend, "_import_sounddevice", lambda: sd)
+    clock = Mock()
+    clock.monotonic.side_effect = [0, 1, 9.9, 11, 14]
+    monkeypatch.setattr(capture, "time", clock)
+    backend.capture_utterance(start_timeout_s=10, max_seconds=4)
+    assert stream.read.call_count == 3
+
+
+def test_writing_preview_no_focus_cancel_and_discard_late_chunks(window, monkeypatch):
+    orch = window.orchestrator
+    stop = Mock()
+    monkeypatch.setattr(orch, "cancel_writing", stop, raising=False)
+    window.floating_avatar.show()
+    bubble = window.floating_avatar.bubble
+    orch.on_writing_preview("")
+    wait_for(lambda: bubble.isVisible())
+    from PySide6.QtCore import Qt
+    assert bubble.testAttribute(Qt.WA_ShowWithoutActivating)
+    assert not bubble.confirm_button.isVisible()
+    orch.on_writing_preview("<b>Teste</b>")
+    wait_for(lambda: bubble.message_label.toPlainText() == "<b>Teste</b>")
+    assert bubble.cancel_button.isVisible()
+    bubble.cancel_button.click()
+    stop.assert_called_once()
+    orch.on_writing_preview("texto tardio")
+    QApplication.processEvents()
+    assert not bubble.isVisible()
+    window._on_pipeline_result(PipelineResult(state=AssistantState.IDLE, status="cancelled", message="Cancelado"))
+    assert window.status_view.response_display.toPlainText() == "Cancelado"
+    assert window.status_view.interrupt_button.text() == "Interromper fala"

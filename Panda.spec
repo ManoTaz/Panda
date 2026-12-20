@@ -4,6 +4,10 @@ from PyInstaller.utils.hooks import collect_submodules
 from PyInstaller.utils.hooks import collect_all, copy_metadata
 
 datas = copy_metadata('kokoro-onnx')
+datas += copy_metadata('trafilatura', recursive=True)
+for package in ('trafilatura', 'courlan', 'htmldate'):
+    from PyInstaller.utils.hooks import collect_data_files
+    datas += collect_data_files(package)
 binaries = []
 hiddenimports = ['win32com.client', 'win32api', 'win32gui', 'win32con', 'win32process', 'pywintypes']
 hiddenimports += collect_submodules('panda')

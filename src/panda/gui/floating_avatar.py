@@ -23,6 +23,7 @@ _STATE_TOOLTIPS: dict[AssistantState, str] = {
     AssistantState.AWAITING_CLARIFICATION: "Panda — Aguardando esclarecimento",
     AssistantState.RESPONDING: "Panda — Respondendo...",
     AssistantState.VISION: "Panda — Analisando imagem...",
+    AssistantState.RESEARCH: "Panda — Pesquisando na internet...",
 }
 
 
@@ -133,7 +134,10 @@ class FloatingAvatarWidget(QWidget):
         self._action_interrupt.setEnabled(state == AssistantState.RESPONDING)
         self._update_tooltip()
         self.update()
-        if state in (AssistantState.INTERPRETING, AssistantState.EXECUTING, AssistantState.VISION):
+        if self.bubble._writing and state in (AssistantState.INTERPRETING, AssistantState.RESEARCH):
+            return
+        if state in (AssistantState.INTERPRETING, AssistantState.EXECUTING,
+                     AssistantState.VISION, AssistantState.RESEARCH):
             self.bubble.hide()
 
     def show_bubble(
@@ -154,6 +158,18 @@ class FloatingAvatarWidget(QWidget):
             timeout_ms=timeout_ms,
         )
 
+    def preview_writing(self, text: str, first: bool) -> None:
+        if not self._bubbles_enabled or not self.isVisible():
+            return
+        if first:
+            self.bubble.show_message(text, anchor_widget=self, title="Escrevendo…",
+                                     timeout_ms=0, writing=True)
+        elif self.bubble.isVisible():
+            self.bubble.message_label.setPlainText(text)
+            self.bubble._position_near(self)
+        scroll = self.bubble.message_label.verticalScrollBar()
+        scroll.setValue(scroll.maximum())
+
     def apply_result(self, result: PipelineResult) -> None:
         if not self._bubbles_enabled or not self.isVisible():
             return
@@ -169,6 +185,9 @@ class FloatingAvatarWidget(QWidget):
             title = "Uma dúvida"
         if result.status == "error":
             title = "Panda — Aviso"
+        if token and result.confirmation_label == "Inserir":
+            title = "Revisar texto"
+        self.bubble.confirm_button.setText(result.confirmation_label)
         self.show_bubble(
             result.message,
             title=title,

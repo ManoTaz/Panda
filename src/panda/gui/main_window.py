@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from panda.audio.wake_word import WakeWordListener
-from panda.core.orchestrator import AssistantState, PandaOrchestrator, PipelineResult
+from panda.core.orchestrator import AssistantState, PandaOrchestrator, PipelineResult, QuestionCapture
 from panda.gui.floating_avatar import FloatingAvatarWidget
 from panda.gui.hotkey import GlobalHotkeyManager
 from panda.gui.theme import build_app_stylesheet, create_panda_icon
@@ -66,6 +66,7 @@ class MainWindow(QMainWindow):
         self._tray_notified = False
         self._is_shut_down = False
         self._typed_turn = None
+        self._question_count = 0
         self._followup_request: PipelineResult | None = None
         self._followup_capture: threading.Event | None = None
         self._followup_blocked = False
@@ -90,6 +91,8 @@ class MainWindow(QMainWindow):
         self.cancel_vision_shortcut.activated.connect(self._cancel_vision)
         self.orchestrator.vision_capture = self.vision.capture
         self.worker = PipelineWorker(self.orchestrator)
+        self._writing = False
+        self._writing_stopped = False
         self.worker.start()
 
         cfg = self.orchestrator.config
@@ -202,11 +205,13 @@ class MainWindow(QMainWindow):
 
         # PipelineWorker -> StatusView & HistoryView
         self.worker.state_changed.connect(self.status_view.set_state)
+        self.worker.state_changed.connect(self._writing_state)
         self.worker.state_changed.connect(self._update_vision_shortcut)
         self.worker.state_changed.connect(self._allow_manual_turn)
         self.worker.busy_changed.connect(self.status_view.set_busy)
         self.worker.busy_changed.connect(self._sync_conversation)
         self.worker.result_ready.connect(self._on_pipeline_result)
+        self.worker.writing_preview.connect(self._preview_writing)
         self.worker.error_occurred.connect(self._on_worker_error)
 
         # WakeWordListener
@@ -244,6 +249,7 @@ class MainWindow(QMainWindow):
             self.floating_avatar.listen_requested.connect(self.trigger_voice_command)
             self.floating_avatar.conversation_requested.connect(self.toggle_conversation)
             self.floating_avatar.interrupt_requested.connect(self._interrupt_speech)
+            self.floating_avatar.bubble.writing_cancelled.connect(self._interrupt_speech)
             self.floating_avatar.wake_word_toggled.connect(self.set_wake_word_enabled)
             self.floating_avatar.open_panel_requested.connect(self.restore_and_focus)
             self.floating_avatar.silent_toggled.connect(self.status_view.set_silent_mode)
@@ -281,7 +287,48 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _interrupt_speech(self) -> None:
+        if self._writing:
+            self._writing_stopped = True
+            self.orchestrator.cancel_writing()
+            self.status_view.interrupt_button.setEnabled(False)
+            self.status_view.response_display.setPlainText("Cancelando escrita…")
+            if self.floating_avatar is not None:
+                self.floating_avatar.bubble.hide()
+            return
         self.orchestrator.interrupt_speech()
+
+    @Slot(str)
+    def _preview_writing(self, text: str) -> None:
+        if self._is_shut_down or self._writing_stopped:
+            return
+        first = not self._writing
+        self._writing = True
+        view = self.status_view
+        view.confirmation_card.hide()
+        view.interrupt_button.setText("Interromper escrita")
+        view.interrupt_button.setEnabled(True)
+        preview = text or "Preparando o texto…"
+        view.response_display.setPlainText(preview)
+        scroll = view.response_display.verticalScrollBar()
+        scroll.setValue(scroll.maximum())
+        if self.floating_avatar is not None:
+            self.floating_avatar.preview_writing(preview, first)
+
+    @Slot(str)
+    def _writing_state(self, state: str) -> None:
+        if self._writing:
+            if state in (AssistantState.INTERPRETING.value, AssistantState.RESEARCH.value):
+                self.status_view.interrupt_button.setEnabled(not self._writing_stopped)
+            else:
+                self._finish_writing_preview()
+
+    def _finish_writing_preview(self) -> None:
+        if self._writing:
+            self._writing = self._writing_stopped = False
+            self.status_view.interrupt_button.setText("Interromper fala")
+            self.status_view.interrupt_button.setEnabled(False)
+            if self.floating_avatar is not None:
+                self.floating_avatar.bubble.hide()
 
     @Slot()
     def toggle_conversation(self) -> None:
@@ -325,6 +372,9 @@ class MainWindow(QMainWindow):
         self.voice_ai_settings_view.save_button.setEnabled(not active and not busy)
         privacy = "sem histórico" if self.orchestrator.config.conversation_temporary else "com histórico"
         view.conversation_label.setText(f"Conversa ativa · {privacy}" if active else "Ctrl+Shift+C")
+        if self.orchestrator.dictating:
+            view.conversation_label.setText("Ditado ativo · sem histórico")
+            view.conversation_button.setText("Parar ditado")
         if self.floating_avatar is not None:
             self.floating_avatar.set_conversation_active(active)
         if not busy and self._typed_turn is not None:
@@ -334,7 +384,7 @@ class MainWindow(QMainWindow):
             return
         if not busy and (active or self._followup_request is not None):
             # Give the speaker output and wake-word stream time to drain.
-            self._next_turn.start(350 if active else 150)
+            self._next_turn.start(350 if active else 300)
 
     @Slot(str)
     def _allow_manual_turn(self, state: str) -> None:
@@ -358,7 +408,11 @@ class MainWindow(QMainWindow):
                 if pending is None or pending.token != request.confirmation_token:
                     self._sync_conversation()
                     return
-            self._followup_capture = threading.Event()
+            if request.expects_reply and not request.retry_listening:
+                self._question_count += 1
+                self._followup_capture = QuestionCapture()
+            else:
+                self._followup_capture = threading.Event()
             self.worker.submit_voice(speak=not self.orchestrator.silent_mode,
                                      followup=self._followup_capture)
             return
@@ -513,9 +567,15 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def _on_pipeline_result(self, result: PipelineResult) -> None:
+        self._finish_writing_preview()
         waiting = result.status in {"awaiting_confirmation", "awaiting_clarification"}
         retry = result.retry_listening and self._followup_capture is None
-        if ((waiting or retry) and not self.orchestrator.conversation_active
+        if self._followup_capture is None:
+            self._question_count = 0
+        config = self.orchestrator.config
+        question = (result.expects_reply and not result.retry_listening and config.followup_enabled
+                    and self._question_count < config.followup_limit)
+        if ((waiting or retry or question) and not self.orchestrator.conversation_active
                 and result.transcript is not None and not self._followup_blocked
                 and self._typed_turn is None and not self._is_shut_down):
             self._followup_request = result
@@ -531,6 +591,7 @@ class MainWindow(QMainWindow):
 
     @Slot(str)
     def _on_worker_error(self, message: str) -> None:
+        self._finish_writing_preview()
         if self.orchestrator.conversation_active:
             self.toggle_conversation()
         self.status_view.show_error(message)
@@ -586,6 +647,8 @@ class MainWindow(QMainWindow):
         if self._is_shut_down:
             return
         self._is_shut_down = True
+        if self._writing:
+            self.orchestrator.cancel_writing()
         self._cancel_followup()
         self.vision.shutdown()
         self.orchestrator.cancel_vision()

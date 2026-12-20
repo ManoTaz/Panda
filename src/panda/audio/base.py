@@ -113,6 +113,7 @@ class AudioCaptureBackend(ABC):
         self,
         max_seconds: float | None = None,
         silence_timeout_s: float | None = None,
+        start_timeout_s: float | None = None,
     ) -> AudioResult:
         """Capture a single spoken utterance using VAD/silence detection."""
 

@@ -45,12 +45,15 @@ class MessageText(QTextEdit):
 
 class SpeechBubblePopup(QWidget):
     confirmation_responded = Signal(str, bool)
+    writing_cancelled = Signal()
 
     def __init__(self, parent=None):
-        super().__init__(parent, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        super().__init__(parent, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
+                         | Qt.WindowDoesNotAcceptFocus)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self._pending_token = None
+        self._writing = False
         self._auto_hide_timer = QTimer(self)
         self._auto_hide_timer.setSingleShot(True)
         self._auto_hide_timer.timeout.connect(self._fade_out)
@@ -126,6 +129,10 @@ class SpeechBubblePopup(QWidget):
         self._respond(True)
 
     def _decline(self):
+        if self._writing:
+            self.hide()
+            self.writing_cancelled.emit()
+            return
         self._respond(False)
 
     def _respond(self, approved):
@@ -161,7 +168,10 @@ class SpeechBubblePopup(QWidget):
             self._auto_hide_timer.start(self._timeout)
         super().leaveEvent(event)
 
-    def show_message(self, text, *, anchor_widget, title="Panda", confirmation_token=None, timeout_ms=7000):
+    def show_message(self, text, *, anchor_widget, title="Panda", confirmation_token=None,
+                     timeout_ms=7000, writing=False):
+        self._writing = writing
+        self.cancel_button.setText("Interromper" if writing else "Cancelar")
         self._auto_hide_timer.stop()
         self._animation.stop()
         self._pending_token = confirmation_token
@@ -172,7 +182,7 @@ class SpeechBubblePopup(QWidget):
         self.title_label.setStyleSheet(f"font: 600 14px 'Segoe UI'; color: {COLORS[self._state]};")
         self._copy_icon()
         self.confirm_button.setVisible(confirm)
-        self.cancel_button.setVisible(confirm)
+        self.cancel_button.setVisible(confirm or writing)
         self.message_label.setPlainText(text)
         self.ensurePolished()
         self._position_near(anchor_widget)
@@ -191,7 +201,7 @@ class SpeechBubblePopup(QWidget):
         area = work_area(anchor)
         rect = anchor.frameGeometry()
         confirm = bool(self._pending_token)
-        footer = 50 if confirm else 0
+        footer = 50 if confirm or self._writing else 0
         width = min(356, area.width())
         doc = self.message_label.document()
         measurement = (doc.revision(), width, footer, self.logicalDpiY())

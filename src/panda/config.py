@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 logger = logging.getLogger("panda.config")
 
 OVERRIDABLE_SETTING_KEYS: tuple[str, ...] = (
+    "followup_enabled", "followup_context", "followup_wait_s", "followup_limit",
     "conversation_timeout_s",
     "conversation_temporary",
     "conversation_roots",
@@ -107,6 +108,10 @@ class PandaConfig(BaseModel):
     wake_word_whisper_model: str = "small"
     context_window_turns: int = Field(default=8, ge=1)
     conversation_timeout_s: int = Field(default=60, ge=10, le=600)
+    followup_enabled: bool = True
+    followup_context: bool = True
+    followup_wait_s: int = Field(default=10, ge=2, le=30)
+    followup_limit: int = Field(default=5, ge=1, le=10)
     conversation_temporary: bool = True
     conversation_roots: list[Path] = Field(default_factory=list)
     confirmation_ttl_seconds: int = Field(default=60, ge=1)

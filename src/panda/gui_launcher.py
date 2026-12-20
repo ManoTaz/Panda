@@ -16,6 +16,63 @@ def _ensure_stdio() -> None:
 
 def main() -> int:
     _ensure_stdio()
+    if sys.argv[1:] == ["--writing-self-test"]:
+        from panda import writing
+        from panda.ai.ollama_client import OllamaInterpreter
+
+        request = writing.parse_request("Panda, digite um texto sobre amor em duas frases.")
+        chunks = []
+        if not request:
+            return 10
+        try:
+            result = writing.generate(OllamaInterpreter(), request, on_chunk=chunks.append,
+                                      cancelled=lambda: False)
+        except RuntimeError:
+            return 11
+        return 0 if chunks and result.strip() == chunks[-1].strip() else 12
+    if sys.argv[1:] == ["--personality-self-test"]:
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from panda.ai.base import InterpretationContext
+        from panda.ai.personality import load_personality
+        from panda.ai.prompts import build_system_prompt
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            profile = load_personality(root)
+            file = root / "PERSONALITY.md"
+            if "tsundere" not in profile or not file.is_file():
+                return 8
+            file.write_text("Estilo de teste", encoding="utf-8")
+            ctx = InterpretationContext(user_text="Oi", personality=load_personality(root))
+            return 0 if "Estilo de teste" in build_system_prompt(ctx) else 9
+    if sys.argv[1:] == ["--document-self-test"]:
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from panda.desktop_input import parse_input
+        from panda.documents import Draft, save_document
+        from panda.research import parse_query
+
+        with TemporaryDirectory() as folder:
+            request = parse_query("Pesquise sobre Python e salve em Markdown")
+            draft = Draft(title="Teste", summary="Teste local.", notes=["Acentuação"])
+            path = save_document(Path(folder), draft, [])
+            key = parse_input("Pressione Control mais Shift mais S")
+            return 0 if (request and request.document and key and key.value == "Ctrl+Shift+S"
+                         and "Acentuação" in path.read_text(encoding="utf-8")) else 7
+    if sys.argv[1:] == ["--pages-self-test"]:
+        from panda.pages import read_page
+
+        page = read_page("https://www.python.org/about/")
+        return 0 if len(page.text) > 300 and "Python" in page.text else 6
+    if sys.argv[1:] == ["--searxng-self-test"]:
+        from panda.research import DEFAULT_URL, SearchFailure, search
+
+        try:
+            result = search("Python documentation", DEFAULT_URL, None, lambda: False)
+        except SearchFailure:
+            return 4
+        return 0 if result.sources else 5
     if sys.argv[1:] == ["--vision-self-test"]:
         # Exercise the packaged GUI and OCR without opening a vault or the desktop.
         os.environ["QT_QPA_PLATFORM"] = "offscreen"

@@ -24,6 +24,7 @@ class InterpretationContext(BaseModel):
     """All contextual state passed to the AI command interpreter."""
 
     user_text: str
+    personality: str = Field(default="", repr=False)
     recent_turns: list[ContextTurn] = Field(default_factory=list)
     limited_catalog: frozenset[str] | None = None
     conversation_active: bool = False
@@ -56,6 +57,7 @@ class DirectReply(BaseModel):
     """Interpreter result containing a direct pt-BR conversational reply."""
 
     kind: Literal["reply"] = "reply"
+    expects_reply: bool | None = None
     message: str
 
 

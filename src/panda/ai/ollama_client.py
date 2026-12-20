@@ -359,7 +359,9 @@ class OllamaInterpreter(CommandInterpreter):
             return ExecuteActions(calls=[call])
 
         if kind == "reply" and "message" in parsed:
-            return DirectReply(message=str(parsed["message"]))
+            flag = parsed.get("expects_reply")
+            return DirectReply(message=str(parsed["message"]),
+                               expects_reply=flag if isinstance(flag, bool) else None)
 
         if "message" in parsed and len(parsed) == 1:
             return DirectReply(message=str(parsed["message"]))

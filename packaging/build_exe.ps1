@@ -22,6 +22,10 @@ python -m PyInstaller `
     --collect-all faster_whisper `
     --collect-all kokoro_onnx `
     --copy-metadata kokoro-onnx `
+    --recursive-copy-metadata trafilatura `
+    --collect-data trafilatura `
+    --collect-data courlan `
+    --collect-data htmldate `
     --collect-all espeakng_loader `
     --collect-all phonemizer `
     --collect-all sounddevice `

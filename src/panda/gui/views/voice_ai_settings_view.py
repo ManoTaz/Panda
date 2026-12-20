@@ -262,6 +262,17 @@ class VoiceAISettingsView(QWidget):
         self.conversation_timeout.setRange(10, 600)
         self.conversation_timeout.setSuffix(" s")
         form.addRow("Encerrar após inatividade", self.conversation_timeout)
+        self.followup_enabled = QCheckBox("Ouvir após perguntas da Panda por voz")
+        self.followup_context = QCheckBox("Usar contexto nas respostas complementares")
+        form.addRow(self.followup_enabled)
+        form.addRow(self.followup_context)
+        self.followup_wait = QSpinBox()
+        self.followup_wait.setRange(2, 30)
+        self.followup_wait.setSuffix(" s")
+        form.addRow("Espera pelo início da fala", self.followup_wait)
+        self.followup_limit = QSpinBox()
+        self.followup_limit.setRange(1, 10)
+        form.addRow("Limite de perguntas consecutivas", self.followup_limit)
         self.conversation_roots = QPlainTextEdit()
         self.conversation_roots.setPlaceholderText("Uma pasta por linha. Apague a linha para retirar a permissão.")
         self.conversation_roots.setFixedHeight(86)
@@ -464,6 +475,10 @@ class VoiceAISettingsView(QWidget):
         self.wake_word_model_combo.setCurrentText(cfg.wake_word_whisper_model)
         self.wake_word_enabled_checkbox.setChecked(bool(cfg.wake_word_enabled))
         self.conversation_temporary.setChecked(cfg.conversation_temporary)
+        self.followup_enabled.setChecked(cfg.followup_enabled)
+        self.followup_context.setChecked(cfg.followup_context)
+        self.followup_wait.setValue(cfg.followup_wait_s)
+        self.followup_limit.setValue(cfg.followup_limit)
         self.conversation_timeout.setValue(cfg.conversation_timeout_s)
         self.conversation_roots.setPlainText("\n".join(map(str, cfg.conversation_roots)))
 
@@ -554,6 +569,10 @@ class VoiceAISettingsView(QWidget):
             "wake_word_whisper_model": wake_word_model,
             "wake_word_enabled": self.wake_word_enabled_checkbox.isChecked(),
             "conversation_temporary": self.conversation_temporary.isChecked(),
+            "followup_enabled": self.followup_enabled.isChecked(),
+            "followup_context": self.followup_context.isChecked(),
+            "followup_wait_s": self.followup_wait.value(),
+            "followup_limit": self.followup_limit.value(),
             "conversation_timeout_s": self.conversation_timeout.value(),
             "conversation_roots": roots,
             "floating_avatar_enabled": self.floating_avatar_checkbox.isChecked(),

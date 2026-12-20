@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from html import escape
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -11,7 +13,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMenu,
     QPushButton,
-    QTextEdit,
+    QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
@@ -28,6 +30,7 @@ STATE_LABELS_PTBR: dict[str, tuple[str, str]] = {
     AssistantState.EXECUTING.value: ("Executando...", "#f59e0b"),
     AssistantState.RESPONDING.value: ("Respondendo...", "#10b981"),
     AssistantState.VISION.value: ("Analisando • Esc cancela", "#36cecf"),
+    AssistantState.RESEARCH.value: ("Pesquisando...", "#4c8bf5"),
 }
 
 
@@ -146,6 +149,7 @@ class StatusView(QWidget):
         conf_layout.addWidget(conf_title)
 
         self.confirmation_prompt_label = QLabel("")
+        self.confirmation_prompt_label.setTextFormat(Qt.PlainText)
         self.confirmation_prompt_label.setWordWrap(True)
         self.confirmation_prompt_label.setStyleSheet("background: transparent;")
         conf_layout.addWidget(self.confirmation_prompt_label)
@@ -221,7 +225,8 @@ class StatusView(QWidget):
         response_caption.setObjectName("MutedLabel")
         output_layout.addWidget(response_caption)
 
-        self.response_display = QTextEdit()
+        self.response_display = QTextBrowser()
+        self.response_display.setOpenExternalLinks(True)
         self.response_display.setReadOnly(True)
         self.response_display.setPlaceholderText("As respostas e execuções do Panda aparecerão aqui.")
         output_layout.addWidget(self.response_display, 1)
@@ -310,7 +315,16 @@ class StatusView(QWidget):
         if result.transcript is not None:
             self.transcript_label.setText(result.transcript or "(silêncio)")
 
-        if result.message:
+        if result.sources:
+            links = "<br>".join(
+                f'<a href="{escape(url)}">[{i}] {escape(title)}</a>'
+                for i, (title, url) in enumerate(result.sources, 1)
+                if url.startswith(("https://", "http://"))
+            )
+            answer = escape(result.message).replace("\n", "<br>")
+            self.response_display.setHtml(f"{answer}<p><b>Fontes</b><br>{links}</p>")
+        elif result.message:
+            self.response_display.clear()
             self.response_display.setPlainText(result.message)
 
         if result.actions_executed:
@@ -326,6 +340,7 @@ class StatusView(QWidget):
             and result.confirmation_token
         ):
             self._pending_token = result.confirmation_token
+            self.confirm_button.setText(result.confirmation_label)
             self.confirmation_prompt_label.setText(
                 result.confirmation_prompt or result.message
             )

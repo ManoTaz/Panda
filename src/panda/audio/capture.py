@@ -113,6 +113,7 @@ class SoundDeviceCapture(AudioCaptureBackend):
         self,
         max_seconds: float | None = None,
         silence_timeout_s: float | None = None,
+        start_timeout_s: float | None = None,
     ) -> AudioResult:
         sd = self._import_sounddevice()
         max_s = self.max_seconds if max_seconds is None else max_seconds
@@ -135,7 +136,8 @@ class SoundDeviceCapture(AudioCaptureBackend):
             ) as stream:
                 while self.cancel_event is None or not self.cancel_event.is_set():
                     now = time.monotonic()
-                    if now - start_time >= max_s:
+                    deadline = max_s if speech_started or start_timeout_s is None else start_timeout_s
+                    if now - start_time >= deadline:
                         break
                     data, _overflowed = stream.read(blocksize)
                     chunk = _to_pcm_bytes(data)
@@ -145,6 +147,9 @@ class SoundDeviceCapture(AudioCaptureBackend):
                     rms = _rms_int16(chunk)
                     self.input_level = min(1.0, rms / 2400)
                     if rms >= self.silence_threshold:
+                        if not speech_started and start_timeout_s is not None:
+                            start_time = now
+                            del collected[:-3]
                         speech_started = True
                         last_voice_time = now
                     elif speech_started and (now - last_voice_time >= silence_s):
@@ -334,6 +339,7 @@ class QtAudioCapture(AudioCaptureBackend):
         self,
         max_seconds: float | None = None,
         silence_timeout_s: float | None = None,
+        start_timeout_s: float | None = None,
     ) -> AudioResult:
         qt_core, _ = self._import_qt_multimedia()
         max_s = self.max_seconds if max_seconds is None else max_seconds
@@ -349,7 +355,8 @@ class QtAudioCapture(AudioCaptureBackend):
             app = qt_core.QCoreApplication.instance()
             while self.cancel_event is None or not self.cancel_event.is_set():
                 now = time.monotonic()
-                if now - start_time >= max_s:
+                deadline = max_s if speech_started or start_timeout_s is None else start_timeout_s
+                if now - start_time >= deadline:
                     break
                 if app is not None:
                     app.processEvents()
@@ -361,6 +368,9 @@ class QtAudioCapture(AudioCaptureBackend):
                         rms = _rms_int16(available)
                         self.input_level = min(1.0, rms / 2400)
                         if rms >= self.silence_threshold:
+                            if not speech_started and start_timeout_s is not None:
+                                start_time = now
+                                del collected[:-3]
                             speech_started = True
                             last_voice_time = now
                 if speech_started and (now - last_voice_time >= silence_s):
@@ -420,6 +430,7 @@ class BufferCapture(AudioCaptureBackend):
         self,
         max_seconds: float | None = None,
         silence_timeout_s: float | None = None,
+        start_timeout_s: float | None = None,
     ) -> AudioResult:
         if not self._queue:
             raise AudioCaptureError("BufferCapture não possui áudio enfileirado.")

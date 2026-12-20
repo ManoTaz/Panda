@@ -30,10 +30,11 @@ class Request:
 class Answer:
     message: str
     speech: str
+    content: bool = True
 
 
 def _reply(message: str) -> Answer:
-    return Answer(message, message)
+    return Answer(message, message, content=False)
 
 
 def _intent(text: str) -> Request | None:

@@ -40,7 +40,7 @@ def _post(client: httpx.Client, url: str, payload: dict) -> dict:
 
 
 def analyze(interpreter: OllamaInterpreter, question: str, images: list[Image.Image],
-            text: str = "") -> str:
+            text: str = "", *, research: bool = False, schema: dict | None = None) -> str:
     """Send visual evidence only after confirming a local model and endpoint."""
     if not images and not text.strip():
         return "NEED_REGION"
@@ -64,7 +64,7 @@ def analyze(interpreter: OllamaInterpreter, question: str, images: list[Image.Im
                     or not isinstance(caps, list) or "completion" not in caps):
                 raise RuntimeError("Não foi possível confirmar um modelo de conversa local.")
             user = {"role": "user", "content": json.dumps(
-                {"pergunta": question, "texto_extraido": text[:5000]}, ensure_ascii=False
+                {"pergunta": question, "texto_extraido": text[:18000 if research else 5000]}, ensure_ascii=False
             )}
             if images:
                 if "vision" not in caps:
@@ -74,7 +74,8 @@ def analyze(interpreter: OllamaInterpreter, question: str, images: list[Image.Im
             result = _post(client, str(url.join("/api/chat")), {
                 "model": model, "stream": False, "think": False,
                 "messages": [{"role": "system", "content": _SYSTEM}, user],
-                "options": {"temperature": 0, "num_predict": 384},
+                **({"format": schema} if schema else {}),
+                "options": {"temperature": 0, "num_predict": 1600 if schema else (768 if research else 384)},
             })
     except httpx.TimeoutException:
         raise RuntimeError("O Ollama local demorou demais para responder.") from None

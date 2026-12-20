@@ -14,6 +14,7 @@ COLORS = {
     State.AWAITING_CLARIFICATION: "#ffe560", State.EXECUTING: "#32baff",
     State.RESPONDING: MINT,
     State.VISION: "#36cecf",
+    State.RESEARCH: "#77baff",
 }
 
 
@@ -68,6 +69,9 @@ def badge(p: QPainter, state: State, t: float):
     p.setBrush(Qt.BrushStyle.NoBrush)
     if state == State.IDLE:
         _dot(p, 0, 0, 3.5, 3.5, INK)
+    elif state == State.RESEARCH:
+        p.drawEllipse(QRectF(-7, -7, 11, 11))
+        p.drawLine(QPointF(3, 3), QPointF(7, 7))
     elif state == State.VISION:
         p.drawEllipse(QRectF(-8, -5, 16, 10))
         _dot(p, 0, 0, 2.6, 2.6, INK)
