@@ -57,3 +57,38 @@ def test_cancel_or_remote():
         with pytest.raises(RuntimeError):
             writing.generate(OllamaInterpreter(base_url=url), writing.WritingRequest("um poema"),
                              on_chunk=print, cancelled=lambda: True)
+
+
+@pytest.mark.parametrize("text", [
+    "Deixa isso mais profissional.", "Deixe isso mais profissional.",
+    "Panda, pode deixar isso mais profissional?", "Você consegue melhorar este texto?",
+    "Eu queria que você reescrevesse esse trecho.", "Dá pra corrigir o texto selecionado?",
+    "Deixa isso aqui mais formal", "Reformula essa frase", "Dá uma revisada nesse texto",
+    "Por favor, torna esse trecho mais curto", "Tem como ajustar o meu texto?",
+])
+def test_colloquial_editing(text):
+    assert writing.parse_request(text).selection
+    assert writing.is_revision(text)
+
+
+@pytest.mark.parametrize("text", [
+    "Traduza a seleção, por favor.", "Traduz esse texto da imagem", "Traduza a área selecionada",
+    "Digite: deixa isso mais profissional", "Iniciar ditado", "Deixa isso pra lá",
+    "Não corrija esse texto", "Como deixar isso mais profissional?",
+    "Deixa o Spotify mais alto", "Traduza essa mensagem de erro",
+])
+def test_other_intents(text):
+    assert writing.parse_request(text) is None
+
+
+@pytest.mark.parametrize("text", ["Mais curto.", "Deixa ele mais poético", "Pode encurtar?",
+                                  "Não, deixa mais formal", "Um pouco menos formal"])
+def test_revision_only(text):
+    assert writing.is_revision(text)
+    assert writing.parse_request(text) is None
+
+
+@pytest.mark.parametrize("text", ["Faz um poema sobre o mar", "Pode redigir uma carta?",
+                                  "Quero que você escreva um e-mail", "Cria uma história pra mim"])
+def test_colloquial_creation(text):
+    assert writing.parse_request(text).selection is False

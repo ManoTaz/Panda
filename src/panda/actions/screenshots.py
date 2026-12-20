@@ -39,10 +39,13 @@ def register_screenshot(registry: FunctionRegistry, deps: ActionDependencies) ->
     def capture(_: ScreenshotArgs) -> ActionResult:
         try:
             path = save_screenshot(deps.config.data_dir)
+            from PIL import Image
+            with Image.open(path) as saved:
+                saved.verify()
         except (OSError, ValueError, ImportError, RuntimeError):
             return ActionResult(success=False, error_code="capture_failed",
                                 message="Não consegui capturar a tela. Verifique o acesso ao cofre.")
-        return ActionResult(success=True, message="Print salvo na pasta Capturas do cofre.",
+        return ActionResult(success=True, verified=True, message="Print salvo na pasta Capturas do cofre.",
                             data={"file": path.name})
 
     registry.register("take_screenshot", "Tira um print de todos os monitores e salva no cofre do Panda.",

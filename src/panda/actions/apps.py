@@ -241,11 +241,12 @@ def register_apps_actions(
                     error_code="executable_not_found",
                 )
 
+        process = None
         try:
             if target_path.suffix.lower() == ".lnk":
                 os.startfile(str(target_path))  # noqa: S606
             else:
-                subprocess.Popen([str(target_path), *launch_args], shell=False)
+                process = subprocess.Popen([str(target_path), *launch_args], shell=False)
         except OSError as exc:
             return ActionResult(
                 success=False,
@@ -253,9 +254,15 @@ def register_apps_actions(
                 error_code="launch_failed",
             )
 
+        # Launchers may exit successfully after handing off to another process.
+        poll = getattr(process, "poll", None)
+        code = poll() if callable(poll) else None
+        if isinstance(code, int) and code != 0:
+            return ActionResult(success=False, error_code="launch_failed",
+                                message=f"{resolved_name} saiu com código {code}.")
         return ActionResult(
             success=True,
-            message=f"Abrindo {resolved_name}.",
+            message=f"Solicitei a abertura de {resolved_name}.",
             data={
                 "app_name": resolved_name,
                 "executable_path": str(target_path),
@@ -356,6 +363,7 @@ def register_apps_actions(
                 if not remaining_procs:
                     return ActionResult(
                         success=True,
+                        verified=True,
                         message=f"Fechei {display_name}.",
                         data={
                             "app_name": display_name,
@@ -366,7 +374,11 @@ def register_apps_actions(
                         },
                         context_updates={"last_app": display_name},
                     )
-                matched_procs = list(remaining_procs)
+            return ActionResult(
+                success=False,
+                error_code="app_still_running",
+                message=f"{display_name} continua em execução. Confira se há alterações para salvar.",
+            )
 
         # force=True (somente após confirmação no ConfirmationGate)
         terminated_pids: list[int] = []
@@ -394,8 +406,14 @@ def register_apps_actions(
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 continue
 
+        if still_alive:
+            _, survivors = psutil.wait_procs(still_alive, timeout=0.8)
+            if survivors:
+                return ActionResult(success=False, error_code="app_still_running",
+                                    message=f"{display_name} ainda está em execução.")
         return ActionResult(
             success=True,
+            verified=True,
             message=f"Encerrei o aplicativo {display_name} à força.",
             data={
                 "app_name": display_name,
@@ -495,7 +513,7 @@ def register_apps_actions(
 
     registry.register(
         name="close_app",
-        description="Fecha um aplicativo em execução (tenta WM_CLOSE primeiro e encerra o processo se permanecer aberto).",
+        description="Solicita o fechamento normal do aplicativo. Use force apenas se o usuário pedir explicitamente.",
         args_model=CloseAppArgs,
         handler=close_app,
         safety_level=SafetyLevel.MODERATE,

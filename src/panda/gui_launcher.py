@@ -16,6 +16,13 @@ def _ensure_stdio() -> None:
 
 def main() -> int:
     _ensure_stdio()
+    if sys.argv[1:] == ["--reliability-self-test"]:
+        from panda import writing, verification
+        for verb in ("Deixa", "Deixe"):
+            request = writing.parse_request(f"{verb} isso mais profissional.")
+            if not request or not request.selection:
+                return 13
+        return 0 if verification.parse("Confira se o texto foi inserido.") == "" else 14
     if sys.argv[1:] == ["--writing-self-test"]:
         from panda import writing
         from panda.ai.ollama_client import OllamaInterpreter

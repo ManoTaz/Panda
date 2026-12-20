@@ -200,18 +200,24 @@ def test_close_app_confirmation_wm_close_force_and_protected_processes(
     assert wm_closed_pids == [{8881}]
     assert terminated == []
 
-    # 2) When WM_CLOSE leaves process running (e.g. minimized to tray), it escalates to terminate/kill
+    # 2) When WM_CLOSE leaves process running (e.g. minimized to tray), never escalate without explicit authorization
     monkeypatch.setattr("panda.actions.apps.psutil.wait_procs", lambda procs, timeout=1.2: ([], list(procs)))
     escalated_res = spec.handler(CloseAppArgs(app_name="notepad", force=False))
-    assert escalated_res.success is True
+    assert not escalated_res.success
+    assert not terminated and not killed
+    assert soft_res.verified
+    failed = spec.handler(CloseAppArgs(app_name="notepad", force=True))
+    assert not failed.success
     assert terminated == [8881]
     assert killed == [8881]
 
     # 3) force=True terminates/kills directly and reports DESTRUCTIVE safety level
     terminated.clear()
     killed.clear()
+    monkeypatch.setattr("panda.actions.apps.psutil.wait_procs",
+                        lambda procs, timeout: (list(procs), []) if timeout == 0.8 else ([], list(procs)))
     hard_res = spec.handler(CloseAppArgs(app_name="notepad", force=True))
-    assert hard_res.success is True
+    assert hard_res.success and hard_res.verified
     assert hard_res.data["safety_level"] == SafetyLevel.DESTRUCTIVE.value
     assert hard_res.data["force"] is True
     assert terminated == [8881]

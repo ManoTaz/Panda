@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -140,6 +141,28 @@ def _resolve_target_window(
     return windows[0]
 
 
+def _verify(wm, target, sent, check, result):
+    """Poll only the observation, never repeat an action."""
+    if sent is False:
+        return ActionResult(success=False, error_code="window_rejected",
+                            message="O Windows recusou a operação na janela.")
+    for delay in (0, 0.05, 0.12):
+        if delay:
+            time.sleep(delay)
+        try:
+            current = next((w for w in _list_non_panda_windows(wm, os.getpid())
+                            if w.hwnd == target.hwnd and w.pid == target.pid), None)
+            verified = check(current) if current else None
+        except (RuntimeError, OSError):
+            verified = None
+        if verified:
+            return result.model_copy(update={"verified": True})
+    if verified is False:
+        return ActionResult(success=False, error_code="window_state_mismatch",
+                            message=f"A janela '{target.title}' não atingiu o estado solicitado.")
+    return result.model_copy(update={"message": "Enviei o comando, mas não consegui verificar a janela."})
+
+
 def register_windows_actions(
     registry: FunctionRegistry,
     deps: ActionDependencies,
@@ -164,13 +187,14 @@ def register_windows_actions(
             )
             return ActionResult(success=False, message=msg, error_code="window_not_found")
 
-        wm.minimize_window(target.hwnd)
-        return ActionResult(
+        sent = wm.minimize_window(target.hwnd)
+        result = ActionResult(
             success=True,
             message=f"Janela '{target.title}' minimizada.",
             data={"hwnd": target.hwnd, "title": target.title, "process_name": target.process_name},
             context_updates={"last_app": target.process_name or target.title},
         )
+        return _verify(wm, target, sent, lambda w: w.is_minimized, result)
 
     def maximize_window(args: WindowTargetArgs) -> ActionResult:
         wm = _get_wm()
@@ -183,13 +207,14 @@ def register_windows_actions(
             )
             return ActionResult(success=False, message=msg, error_code="window_not_found")
 
-        wm.maximize_window(target.hwnd)
-        return ActionResult(
+        sent = wm.maximize_window(target.hwnd)
+        result = ActionResult(
             success=True,
             message=f"Janela '{target.title}' maximizada.",
             data={"hwnd": target.hwnd, "title": target.title, "process_name": target.process_name},
             context_updates={"last_app": target.process_name or target.title},
         )
+        return _verify(wm, target, sent, lambda w: w.is_maximized and not w.is_minimized, result)
 
     def restore_window(args: WindowTargetArgs) -> ActionResult:
         wm = _get_wm()
@@ -202,13 +227,14 @@ def register_windows_actions(
             )
             return ActionResult(success=False, message=msg, error_code="window_not_found")
 
-        wm.restore_window(target.hwnd)
-        return ActionResult(
+        sent = wm.restore_window(target.hwnd)
+        result = ActionResult(
             success=True,
             message=f"Janela '{target.title}' restaurada.",
             data={"hwnd": target.hwnd, "title": target.title, "process_name": target.process_name},
             context_updates={"last_app": target.process_name or target.title},
         )
+        return _verify(wm, target, sent, lambda w: not w.is_minimized and not w.is_maximized, result)
 
     def focus_window(args: WindowTargetArgs) -> ActionResult:
         wm = _get_wm()
@@ -242,13 +268,14 @@ def register_windows_actions(
                             target = win
                         break
 
-        wm.focus_window(target.hwnd)
-        return ActionResult(
+        sent = wm.focus_window(target.hwnd)
+        result = ActionResult(
             success=True,
             message=f"Foco alterado para '{target.title}'.",
             data={"hwnd": target.hwnd, "title": target.title, "process_name": target.process_name},
             context_updates={"last_app": target.process_name or target.title},
         )
+        return _verify(wm, target, sent, lambda w: wm.get_foreground_window() == w.hwnd, result)
 
     def list_open_windows(_args: ListOpenWindowsArgs) -> ActionResult:
         wm = _get_wm()
@@ -326,7 +353,16 @@ def register_windows_actions(
                 error_code="monitor_error",
             )
 
-        return ActionResult(
+        sent = True
+
+        def on_monitor(w):
+            if w.is_minimized:
+                return None
+            left, top, right, bottom = w.rect
+            return (monitor.left <= (left + right) / 2 < monitor.right
+                    and monitor.top <= (top + bottom) / 2 < monitor.bottom)
+
+        result = ActionResult(
             success=True,
             message=f"Janela '{target.title}' movida para o monitor {monitor.index}.",
             data={
@@ -337,6 +373,7 @@ def register_windows_actions(
             },
             context_updates={"last_app": target.process_name or target.title},
         )
+        return _verify(wm, target, sent, lambda w: on_monitor(w), result)
 
     registry.register(
         name="minimize_window",

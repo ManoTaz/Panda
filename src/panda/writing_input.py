@@ -16,6 +16,7 @@ class Target:
     window: keyboard.Target
     focus: int
     flutter: bool = False
+    native_edit: bool = False
 
     @property
     def title(self):
@@ -46,7 +47,7 @@ def target() -> Target:
             re.search(r"password|senha|terminal|console|putty|mintty", name, re.I) or
             re.search(r"\b(?:senha|password|passphrase)\b", window[2], re.I)):
         raise RuntimeError("Não posso escrever em campos de senha ou terminais.")
-    return Target(window, info.focus, "flutter" in name)
+    return Target(window, info.focus, "flutter" in name, name == "edit")
 
 
 def _check(expected):
@@ -146,12 +147,15 @@ def _transfer(expected, paste=None):
             backup = _snapshot(cb)
             before = cb.GetClipboardSequenceNumber()
         _send(expected, "shortcut", "Ctrl+C")
-        for _ in range(50):
+        # Flutter may publish a selection asynchronously. Never issue a second
+        # Ctrl+C or accept data from a different application.
+        for _ in range(125 if expected.flutter else 50):
             time.sleep(.02)
             if cb.GetClipboardSequenceNumber() != before:
                 break
         else:
             raise RuntimeError("Selecione o trecho desejado no editor e tente novamente.")
+        _check(expected)
         with _open(cb):
             owner = cb.GetClipboardOwner()
             if not owner or win32process.GetWindowThreadProcessId(owner)[1] != expected.window[1]:
@@ -181,16 +185,80 @@ def _clipboard(expected, paste=None):
         raise RuntimeError("Falha na área de transferência. Confira o editor antes de repetir.") from exc
 
 
+def _edit_state(field):
+    """Bounded, transient UTF-16 snapshot for standard Win32 EDIT controls."""
+    import win32process
+    if win32process.GetWindowThreadProcessId(field.focus)[1] != field.window[1]:
+        return None
+
+    def message(code, size=0, data=0):
+        result = ct.c_size_t()
+        ok = ct.windll.user32.SendMessageTimeoutW(
+            wt.HWND(field.focus), code, wt.WPARAM(size), wt.LPARAM(data),
+            0x22, 120, ct.byref(result))  # abort hung windows or destroyed controls
+        if not ok:
+            raise OSError
+        return result.value
+
+    try:
+        length = message(0x000E)  # WM_GETTEXTLENGTH
+        if length > 60_000:
+            return None
+        buffer = ct.create_unicode_buffer(length + 2)
+        if message(0x000D, length + 2, ct.addressof(buffer)) != length:
+            return None
+        selection = message(0x00B0)  # EM_GETSEL, offsets in UTF-16 units
+        start, end = selection & 65535, selection >> 16
+        if start <= end <= length and message(0x000E) == length:
+            return ct.string_at(buffer, length * 2), start * 2, end * 2
+    except OSError:
+        pass
+    return None
+
+
 def read_selection(target: Target) -> str:
+    if target.native_edit:
+        _check(target)
+        state = _edit_state(target)
+        if state is not None:
+            data, start, end = state
+            value = data[start:end].decode("utf-16-le", errors="replace")
+            if not value.strip() or len(value) > 16000:
+                raise RuntimeError("Selecione um trecho de até 16 mil caracteres.")
+            return value
     return _clipboard(target)
 
 
-def insert(target: Target, text: str, original: str = "") -> None:
+def insert(target: Target, text: str, original: str = "") -> bool | None:
     if not text.strip() or len(text) > 32000 or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff]", text):
         raise RuntimeError("O texto é inválido ou ultrapassa 32 mil caracteres.")
-    if original and read_selection(target) != original:
+    _check(target)
+    before = _edit_state(target) if target.native_edit else None
+    if before is not None:
+        data, start, end = before
+        if original and data[start:end] != original.encode("utf-16-le"):
+            raise RuntimeError("A seleção mudou. Cancelei a substituição.")
+    elif original and read_selection(target) != original:
         raise RuntimeError("A seleção mudou. Cancelei a substituição.")
+    normalized = re.sub(r"\r\n?|\n", "\r\n", text)
     if not target.flutter and len(text) <= 160 and not re.search(r"[\r\n\t\u2028\u2029]", text):
         _send(target, "type", text)
     else:
-        _clipboard(target, re.sub(r"\r\n?|\n", "\r\n", text))
+        _clipboard(target, normalized)
+    if before is None:
+        return None
+    expected = data[:start] + normalized.encode("utf-16-le") + data[end:]
+    for _ in range(8):
+        time.sleep(.05)
+        try:
+            _check(target)
+        except RuntimeError:
+            return None
+        after = _edit_state(target)
+        if after is None:
+            return None
+        if after[0] == expected:
+            return True
+    if after[0] == data:
+        raise RuntimeError("O campo não mudou após a escrita. Confira o editor.")
+    return None

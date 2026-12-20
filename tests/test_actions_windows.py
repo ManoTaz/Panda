@@ -250,3 +250,11 @@ def test_windows_actions_exclude_own_pid_and_cycle_focus(
     )
     assert move_res.success is True
     assert move_res.data["monitor_index"] == 2
+
+    assert all(r.verified for r in (focus_res, min_res, rest_res, max_res, move_res))
+    wm.minimize_window = lambda hwnd: True
+    failed = registry.get("minimize_window").handler(
+        registry.validate_call("minimize_window", {"app_name": "spotify"})[1]
+    )
+    assert not failed.success and not failed.verified
+    assert failed.error_code == "window_state_mismatch"

@@ -327,8 +327,13 @@ class StatusView(QWidget):
             self.response_display.clear()
             self.response_display.setPlainText(result.message)
 
-        if result.actions_executed:
-            self.actions_label.setText(f"Ações executadas: {', '.join(result.actions_executed)}")
+        outcomes = {"verified": "Resultado verificado", "sent": "Executado sem verificação",
+                    "waiting": "Aguardando resposta", "failed": "Falha",
+                    "inconclusive": "Verificação inconclusiva"}
+        if result.outcome or result.actions_executed:
+            label = outcomes.get(result.outcome, "Ações executadas")
+            detail = ", ".join(result.actions_executed)
+            self.actions_label.setText(f"{label} · {detail}" if detail else label)
         elif result.error_message:
             self.actions_label.setText(f"Detalhe: {result.error_message}")
         else:

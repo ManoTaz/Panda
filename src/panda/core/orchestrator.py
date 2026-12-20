@@ -31,7 +31,7 @@ from panda.documents import save_document
 from panda.audio.base import AudioCaptureBackend, AudioCaptureError
 from panda.audio.capture import create_audio_capture
 from panda.ai.personality import load_personality
-from panda import writing, writing_input
+from panda import writing, writing_input, verification
 from panda.audio.wake_word import normalize_phrase
 from panda.config import PandaConfig, load_effective_config
 from panda.core.context import ContextWindow
@@ -109,6 +109,16 @@ class PipelineResult(BaseModel):
     confirmation_label: str = "Confirmar"
     clarification_question: str | None = None
     clarification_options: list[str] = Field(default_factory=list)
+    verification: str = ""
+
+    @property
+    def outcome(self) -> str:
+        if self.status in {"execution_error", "validation_error", "ai_error"}:
+            return "failed"
+        if self.status in {"awaiting_confirmation", "awaiting_clarification"}:
+            return "waiting"
+        return self.verification
+
     retry_listening: bool = False
     expects_reply: bool = False
     sources: list[tuple[str, str]] = Field(default_factory=list)
@@ -236,6 +246,7 @@ class PandaOrchestrator:
         self._dictation_started = False
         self._capture_cancel = threading.Event()
         self._writing_cancel = threading.Event()
+        self._last_insertion = None
         self.on_writing_preview: Callable[[str], None] | None = None
         self.vision_capture: Callable | None = None
         self._vision = VisionSession()
@@ -280,6 +291,7 @@ class PandaOrchestrator:
         self.context_window.clear()
 
     def cancel_vision(self) -> None:
+        self._last_insertion = None
         self._vision.clear()
 
     def _finish_dictation(self, message: str, speak: bool) -> PipelineResult:
@@ -757,12 +769,10 @@ class PandaOrchestrator:
                 if mode in {"pode inserir", "pode escrever", "pode colocar", "pode colar",
                             "pode digitar", "insira", "sim pode inserir", "sim pode escrever"}:
                     return self.confirm_pending(active_pending.token, approved=True, speak=speak)
-                if mode in {"descartar", "descartar texto", "nao obrigado", "parar escrita", "cancela"}:
+                if mode in {"descartar", "descartar texto", "nao obrigado", "parar escrita", "cancela",
+                            "deixe pra la", "deixa pra la", "deixa para la", "deixe para la"}:
                     return self.confirm_pending(active_pending.token, approved=False, speak=speak)
-                if re.match(r"^(?:nao )?(?:(?:pode|poderia) )?(?:deix\w*|torn\w*|encurt\w*|"
-                            r"ampli\w*|corrij\w*|mude|mud\w*|troqu\w*|reescrev\w*|refa\w*|"
-                            r"resum\w*|traduz\w*|adicione|acrescent\w*|remov\w*|tir\w*|"
-                            r"mais|menos|ajust\w*|prefiro|faca|faz|quero que|substitu\w*)\b", mode):
+                if writing.is_revision(cleaned):
                     previous = self.confirmation_gate.resolve(active_pending.token, False)
                     if previous:
                         return self._write(previous.arguments["request"], source, transcript, speak,
@@ -792,6 +802,14 @@ class PandaOrchestrator:
 
         command = re.sub(r"^(?:(?:ei|ok)\s+)?panda[,\s]+", "", cleaned, flags=re.I)
         if self._pending_clarification is None:
+            check = verification.parse(command)
+            if check is not None:
+                self._set_state(AssistantState.VISION)
+                message, outcome = verification.check_region(
+                    check, self._last_insertion, self.vision_capture, self._cancelled)
+                result = self._research_reply(message, speak, transcript=transcript)
+                result.verification = outcome
+                return result
             composition = writing.parse_request(command)
             if composition:
                 return self._write(composition, source, transcript, speak)
@@ -1149,7 +1167,9 @@ class PandaOrchestrator:
         except (RuntimeError, research.SearchFailure) as exc:
             if cancelled():
                 return self._research_reply("Escrita interrompida.", False, status="cancelled")
-            return self._research_reply(str(exc), speak, status="cancelled")
+            failure = self._research_reply(str(exc), speak, status="cancelled")
+            failure.verification = "failed"
+            return failure
         args["draft"] = draft
         verb = "substituir a seleção" if args["original"] else "inserir o texto"
         prompt = f"Você pode pedir ajustes. Posso {verb} em {target.title[:80]}?"
@@ -1200,6 +1220,7 @@ class PandaOrchestrator:
         except (OSError, ValueError, RuntimeError):
             return self._research_reply("Não consegui salvar o documento no cofre.", speak, sources=sources)
         result = self._research_reply(draft.summary + " Salvei em Documentos no cofre.", speak, sources=sources)
+        result.verification = "verified"
         result.message = f"{draft.summary}\n\nSalvo no cofre em Documentos/{path.name}"
         return result
 
@@ -1351,10 +1372,19 @@ class PandaOrchestrator:
                 return self._research_reply("Rascunho descartado.", speak, status="cancelled")
             args = pending.arguments
             try:
-                writing_input.insert(args["target"], args["draft"], original=args["original"])
+                self._last_insertion = None
+                verified = writing_input.insert(args["target"], args["draft"], original=args["original"])
             except RuntimeError as exc:
-                return self._research_reply(str(exc), speak, status="cancelled")
-            return self._research_reply("Enviei o texto ao editor.", speak, sources=args["sources"])
+                result = self._research_reply(str(exc), speak, status="cancelled")
+                result.verification = "failed"
+                return result
+            self._last_insertion = verification.receipt(args["draft"])
+            confirmed = verified is True
+            result = self._research_reply(
+                "Conferi o texto no editor." if confirmed else "Enviei o texto. Confira no editor.",
+                speak, sources=args["sources"])
+            result.verification = "verified" if confirmed else "sent"
+            return result
         if pending.action_name == "salvar_receita":
             if not approved:
                 return self._research_reply("Tudo bem.", speak, status="cancelled")
@@ -1375,7 +1405,9 @@ class PandaOrchestrator:
                 desktop_input.send_input(desktop_input.InputRequest(args["kind"], args["value"]), args["target"])
             except RuntimeError as exc:
                 return self._research_reply(str(exc), speak, status="cancelled")
-            return self._research_reply("Pronto.", speak)
+            result = self._research_reply("Pronto.", speak)
+            result.verification = "sent"
+            return result
         if pending.action_name in {research.BROWSER_ACTION, research.READ_ACTION}:
             return self._confirm_research(pending, approved, speak)
         meta = self._pending_exec_meta.pop(pending.token, None)
@@ -1526,6 +1558,9 @@ class PandaOrchestrator:
 
     @staticmethod
     def _format_confirmation_prompt(spec: ActionSpec, validated_args: BaseModel) -> str:
+        if spec.name == "close_app" and validated_args.force:
+            return (f"Encerrar {validated_args.app_name} à força? "
+                    "Alterações não salvas podem ser perdidas.")
         if spec.name == "take_screenshot":
             return "Capturar todos os monitores e salvar um PNG na pasta Capturas do cofre?"
         args_dict = validated_args.model_dump()
@@ -1575,8 +1610,8 @@ class PandaOrchestrator:
                 not skip_first_confirmation
                 and self.registry.needs_confirmation(spec, validated_args)
             )
-            if spec.name == "close_app" and not self.config.confirm_close_app:
-                needs_confirm = False
+            if spec.name == "close_app" and not skip_first_confirmation:
+                needs_confirm = validated_args.force or (needs_confirm and self.config.confirm_close_app)
 
             if needs_confirm:
                 prompt = self._format_confirmation_prompt(spec, validated_args)
@@ -1784,6 +1819,7 @@ class PandaOrchestrator:
                     "name": spec.name,
                     "arguments": tool_call.arguments,
                     "success": True,
+                    "verified": action_result.verified,
                     "data": action_result.data,
                 }
             )
@@ -1906,6 +1942,7 @@ class PandaOrchestrator:
             message=final_message,
             history_id=history_id,
             actions_executed=exec_actions,
+            verification="verified" if records and all(r.get("verified") for r in records) else "sent",
         )
 
     def _save_terminal_history(

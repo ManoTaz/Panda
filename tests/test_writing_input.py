@@ -108,3 +108,41 @@ def test_flutter_pastes_even_short_text(desktop, monkeypatch):
     w.insert(field, "Olá")
     send.assert_called_once_with(w.keyboard.InputRequest("shortcut", "Ctrl+V"), T.window)
     w.time.sleep.assert_called_with(1.0)
+
+
+def test_flutter_delayed_selection(desktop, monkeypatch):
+    cb, send = desktop
+    field = w.Target(T.window, T.focus, flutter=True)
+    monkeypatch.setattr(w, "target", lambda: field)
+    cb.GetClipboardSequenceNumber.side_effect = [1] * 70 + [2] * 4
+    assert w.read_selection(field) == "Olá\r\nMundo"
+    send.assert_called_once()
+    cb.SetClipboardData.assert_called_once_with(13, b"old")
+
+
+def test_wrong_owner_never_read_or_restore(desktop):
+    cb, _ = desktop
+    cb.GetClipboardSequenceNumber.side_effect = [1, 2]
+    cb.GetClipboardOwner.return_value = None
+    with pytest.raises(RuntimeError, match="origem"):
+        w.read_selection(T)
+    cb.GetClipboardData.assert_not_called()
+    cb.EmptyClipboard.assert_not_called()
+
+
+@pytest.mark.parametrize("actual", ["🐼fim", "🐼outra", "🐼oi"])
+def test_native_replacement(desktop, monkeypatch, actual):
+    cb, send = desktop
+    field = w.Target(T.window, T.focus, native_edit=True)
+    monkeypatch.setattr(w, "target", lambda: field)
+    before = ("🐼oi".encode("utf-16-le"), 4, 8)
+    after = (actual.encode("utf-16-le"), 4, 8)
+    monkeypatch.setattr(w, "_edit_state", Mock(side_effect=[before, before] + [after] * 8))
+    assert w.read_selection(field) == "oi"
+    if actual == "🐼oi":
+        with pytest.raises(RuntimeError, match="não mudou"):
+            w.insert(field, "fim", "oi")
+    else:
+        assert w.insert(field, "fim", "oi") is (True if actual == "🐼fim" else None)
+    cb.OpenClipboard.assert_not_called()
+    send.assert_called_once()

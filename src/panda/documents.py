@@ -98,4 +98,6 @@ def save_document(vault: Path, draft: Draft, sources: list[tuple[str, str]],
     target = folder / f"{kind}-{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex[:12]}.md"
     with target.open("x", encoding="utf-8", newline="\n") as stream:
         stream.write(content)
+    if target.read_bytes() != content.encode("utf-8"):
+        raise OSError("Não consegui verificar o documento salvo.")
     return target

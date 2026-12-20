@@ -1,5 +1,15 @@
 # Modo Escrita
 
+## Conferir o resultado
+
+Selecione o trecho no editor e diga “Panda, deixa isso mais profissional” ou “Panda, deixe isso mais profissional”. Para ajustar a prévia, diga “Mais curto” ou “Pode deixar mais formal?”. A Panda só substitui a seleção depois da confirmação.
+
+O painel distingue uma solicitação em espera, uma execução sem verificação independente, um resultado verificado e uma falha. Em campos EDIT nativos compatíveis do Windows, a Panda compara o conteúdo anterior e posterior à escrita em memória. No Ruby, o envio de Ctrl+V pode ficar sem verificação independente.
+
+Até dois minutos após o envio, diga “Panda, confira se o texto foi inserido” e recorte apenas o texto enviado, por inteiro. A Panda compara o OCR local da região com uma impressão digital do texto, ignorando maiúsculas e diferenças de espaçamento. Erros de leitura ou palavras extras podem tornar a comparação inconclusiva.
+
+Para procurar um indicador de sucesso, diga “Panda, confere na tela se aparece arquivo salvo” e selecione a área do aviso. Essa conferência confirma apenas a presença da expressão. Nenhum dos dois pedidos repete a ação anterior.
+
 Abra um editor, posicione o cursor e faça o pedido por voz. Mantenha o editor em foco enquanto a Panda prepara a prévia no avatar. A prévia também aparece no painel de status. Não é preciso iniciar uma conversa.
 
 ## Criar, ajustar e inserir

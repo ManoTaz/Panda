@@ -43,6 +43,7 @@ class ActionResult(BaseModel):
     """Resultado determinístico retornado por qualquer ação executada."""
 
     success: bool
+    verified: bool = False
     message: str
     data: dict[str, Any] = Field(default_factory=dict)
     error_code: str | None = None

@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 import json
 import re
+import unicodedata
 
 import httpx
 
@@ -20,31 +21,71 @@ class WritingRequest:
     selection: bool = False
 
 
-_WRITE = r"(?:escrev[ae]|escrever|digit[ae]|digitar|redija|redigir|crie|cria|criar|gere|gerar|produza|produzir|componha|elabore|fa[çc]a)"
+_WRITE = r"(?:escrev[ae]|escrever|escrevesse|digit[ae]|digitar|redija|redige|redigir|crie|cria|criar|gera|gere|gerar|produza|produzir|componha|elabore|elabora|elaborar|fa[çc]a|faz|fazer)"
 _GENRE = (r"(?:texto|poema|poesia|carta|e-?mail|mensagem|introdu[çc][aã]o|resumo|"
           r"artigo|hist[oó]ria|conto|par[aá]grafos?|fun[çc][aã]o|c[oó]digo|script|"
           r"reda[çc][aã]o|relat[oó]rio|roteiro|post|descri[çc][aã]o|frase|cr[oô]nica|"
           r"soneto|ensaio|conclus[aã]o|lista|declara[çc][aã]o|convite|legenda|receita)")
 
 
+_EDIT = (
+    r"(?:corrij[ae]|corrige|corrigir|revis[ae]|revisar|reescrev[ae]|reescrever|reescrevesse|corrigisse|revisasse|"
+    r"traduz[ae]?|traduzir|resum[ae]|resumir|melhor[ae]|melhorar|deix[ae]|deixar|deixasse|melhorasse|"
+    r"torn[ae]|tornar|continu[ae]|continuar|complet[ae]|completar|reformul[ae]|"
+    r"reformular|ajust[ae]|ajustar|arrum[ae]|arrumar|simplifi(?:ca|que|car)|"
+    r"encurt[ae]|encurtar|adapte|adapta|adaptar|transform[ae]|transformar|"
+    r"mude|muda|mudar|refaz|refaca|refazer|da uma (?:revisada|melhorada|arrumada))\b"
+)
+_DISMISS = r"^deix[ae] (?:isso )?(?:pra la|para la|assim|quieto|aberto|como esta)\b"
+_SCREEN = r"\b(?:telas?|imagens|imagem|print|captura|pagina|site|foto|recorte|regiao|area selecionada|janela|ocr|monitor|mensagem de erro)\b|https?://"
+
+
+def _body(text: str) -> str:
+    # Keep the user's spelling for generation, normalize only the routing copy.
+    return re.sub(
+        r"^(?:(?:ei |ok )?panda[, ]+)?(?:por favor[, ]+)?"
+        r"(?:(?:(?:eu )?(?:queria|quero|gostaria|preciso) que (?:voc[êe] |c[êe] )?)|"
+        r"(?:voc[êe] |c[êe] )?(?:pode|poderia|consegue|conseguiria|d[áa] pra|tem como)[, ]+)?"
+        r"(?:por favor[, ]+)?",
+        "", " ".join(text.split()), flags=re.I)
+
+
+def _fold(body: str) -> str:
+    plain = "".join(c for c in unicodedata.normalize("NFD", body.casefold())
+                    if not unicodedata.combining(c))
+    return re.sub(r"(?:[, ]+por favor)?[.!?]*$", "", plain)
+
+
+def is_revision(text: str) -> bool:
+    """A pending preview supplies the object, so short requests are meaningful."""
+    phrase = _fold(_body(re.sub(r"^na[oõ][, ]+|^não[, ]+", "", text, flags=re.I)))
+    if re.search(_SCREEN, phrase) or re.match(_DISMISS, phrase):
+        return False
+    return bool(re.match(_EDIT, phrase) or re.match(
+        r"^(?:ampli[ae]|troque|troca|adicione|adiciona|acrescent[ae]|remov[ae]|tir[ae]|"
+        r"mais|menos|prefiro|faca|faz|substitua|substitui|um pouco mais|um pouco menos)\b", phrase))
+
+
 def parse_request(text: str) -> WritingRequest | None:
-    body = re.sub(r"^(?:(?:ei |ok )?panda[, ]+)?(?:por favor[, ]+)?"
-                  r"(?:(?:voc[êe] )?(?:pode|poderia|consegue) )?",
-                  "", " ".join(text.split()), flags=re.I)
+    body = _body(text)
+    phrase = _fold(body)
+    if re.match(r"^(?:digite|digita|escreva|escreve)\s*:", phrase):
+        return None
     pair = re.fullmatch(rf"(.+?)(?:[,;] *| (?:e |depois ))(?:depois )?({_WRITE} .+)", body, re.I)
     if pair:
         search = parse_query(pair[1])
         if search and search.query and not (search.browser or search.links or search.document):
             return WritingRequest(pair[2], query=search.query)
-    if re.fullmatch(r"(?:traduz\w*|resum\w*) (?:esse texto|este texto|isso|a sele[çc][aã]o)[.!?]*", body, re.I):
-        return None  # Preserve implicit screen requests.
-    if re.match(r"^(?:corrija|corrige|corrigir|revise|revisar|reescreva|reescrever|traduza|"
-                r"traduzir|traduz|resuma|resumir|melhore|deixe|continue|continuar|complete)\b", body, re.I):
-        if re.search(r"\b(?:selecionad[oa]s?|sele[çc][aã]o|(?:esse|este|o) (?:texto|trecho|par[aá]grafo)|"
-                     r"(?:essa|esta) mensagem|isso|escrevendo)\b", body, re.I) or re.fullmatch(
-                     r"(?:traduza|traduz|traduzir) (?:para|pro|pra) (?:o )?[\w-]+[.!?]*", body, re.I):
-            if not re.search(r"\b(?:tela|imagem|print|captura|p[aá]gina|site)\b|https?://|:", body, re.I):
-                return WritingRequest(body, selection=True)
+    if re.match(_EDIT, phrase):
+        if re.match(_DISMISS, phrase) or re.search(_SCREEN, phrase) or ":" in phrase:
+            return None
+        if re.fullmatch(r"(?:traduz\w*|resum\w*) (?:esse texto|este texto|isso|a selecao)", phrase):
+            return None  # These short forms already belong to the screen reader.
+        if re.search(r"\b(?:selecionad[oa]s?|selecao|marcad[oa]s?|"
+                     r"(?:n?esse|n?este|no|o|meu) (?:texto|trecho|paragrafo|email|e-mail)|"
+                     r"(?:essa|esta|minha|a) (?:mensagem|frase|carta)|isso|isto|escrevendo)\b", phrase
+                     ) or re.fullmatch(r"traduz(?:a|ir)? (?:para|pro|pra) (?:o )?[\w-]+", phrase):
+            return WritingRequest(body, selection=True)
     if re.match(rf"^{_WRITE} (?:(?:pra|para) mim )?(?:(?:um|uma|dois|tr[êe]s|cinco|\d+) )?"
                 rf"(?:{_GENRE}|sobre)\b", body, re.I):
         return WritingRequest(body)
