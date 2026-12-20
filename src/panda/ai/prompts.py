@@ -28,10 +28,34 @@ def build_system_prompt(ctx: InterpretationContext) -> str:
         else "{}"
     )
 
+    proactivity = ctx.proactivity_level or "equilibrada"
+    if proactivity == "discreta":
+        proactivity_rule = (
+            "Proatividade discreta: faça somente perguntas estritamente necessárias (dados faltantes). "
+            "Não sugira passos extras."
+        )
+    elif proactivity == "proativa":
+        proactivity_rule = (
+            "Proatividade alta: em respostas abertas (pesquisa, erros, texto), ofereça alternativas "
+            "úteis com mais frequência e aguarde decisão, sem agir sozinha."
+        )
+    else:
+        proactivity_rule = (
+            "Proatividade equilibrada: em respostas abertas (pesquisa, erros, texto), ofereça uma "
+            "continuação claramente útil quando fizer sentido e aguarde decisão."
+        )
+
     followup = (
-        'Evite ofertas genéricas no final. Só se precisar de uma resposta do usuário, '
-        'termine com uma pergunta direta e use {"kind":"reply","message":"...?",'
-        '"expects_reply":true}. Para citações ou retórica use expects_reply false. '
+        f'{proactivity_rule} '
+        'Para ações diretas (pausar música, abrir app, volume, horário), responda curto sem sugerir passos extras. '
+        'Só se precisar de uma resposta do usuário, termine com uma pergunta direta e use '
+        '{"kind":"reply","message":"...?","expects_reply":true}. '
+        'Se o usuário estiver se despedindo naturalmente (ex.: "beleza, vou voltar pro jogo, valeu"), '
+        'responda com uma despedida breve e use {"kind":"reply","message":"...","end_session":true,"expects_reply":false}. '
+        'Se a entrada parecer claramente ruído de transcrição, fala acidental/desconexa ou conversa paralela '
+        'que não é um pedido para a Panda, NÃO tente forçar ou adivinhar uma ação/ferramenta: responda '
+        'imediatamente com {"kind":"reply","message":"","end_session":true,"expects_reply":false}. '
+        'Para citações ou retórica use expects_reply false. '
         'Uma resposta curta continua o assunto, sem autorizar ações anteriores.'
     )
     profile = style(ctx.personality)

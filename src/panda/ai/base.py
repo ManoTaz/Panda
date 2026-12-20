@@ -28,6 +28,7 @@ class InterpretationContext(BaseModel):
     recent_turns: list[ContextTurn] = Field(default_factory=list)
     limited_catalog: frozenset[str] | None = None
     conversation_active: bool = False
+    proactivity_level: Literal["discreta", "equilibrada", "proativa"] = "equilibrada"
     preferences: dict[str, Any] = Field(default_factory=dict)
     available_apps: list[str] = Field(default_factory=list)
     available_sites: list[str] = Field(default_factory=list)
@@ -58,6 +59,7 @@ class DirectReply(BaseModel):
 
     kind: Literal["reply"] = "reply"
     expects_reply: bool | None = None
+    end_session: bool = False
     message: str
 
 

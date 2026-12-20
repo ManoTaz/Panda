@@ -26,6 +26,7 @@ STATE_LABELS_PTBR: dict[str, tuple[str, str]] = {
     AssistantState.TRANSCRIBING.value: ("Transcrevendo...", "#3b82f6"),
     AssistantState.INTERPRETING.value: ("Interpretando...", "#8b5cf6"),
     AssistantState.AWAITING_CONFIRMATION.value: ("Aguardando Confirmação", "#d29922"),
+    AssistantState.AWAITING_FOLLOWUP.value: ("Aguardando complemento...", "#2de2d6"),
     AssistantState.AWAITING_CLARIFICATION.value: ("Aguardando Esclarecimento", "#58a6ff"),
     AssistantState.EXECUTING.value: ("Executando...", "#f59e0b"),
     AssistantState.RESPONDING.value: ("Respondendo...", "#10b981"),

@@ -20,7 +20,14 @@ from PySide6.QtWidgets import (
 )
 
 from panda.audio.wake_word import WakeWordListener
-from panda.core.orchestrator import AssistantState, PandaOrchestrator, PipelineResult, QuestionCapture
+from panda.core.orchestrator import (
+    AssistantState,
+    FollowupCapture,
+    PandaOrchestrator,
+    PipelineResult,
+    PromptFollowupCapture,
+    QuestionCapture,
+)
 from panda.gui.floating_avatar import FloatingAvatarWidget
 from panda.gui.hotkey import GlobalHotkeyManager
 from panda.gui.theme import build_app_stylesheet, create_panda_icon
@@ -70,6 +77,7 @@ class MainWindow(QMainWindow):
         self._followup_request: PipelineResult | None = None
         self._followup_capture: threading.Event | None = None
         self._followup_blocked = False
+        self._restart_voice_after_interrupt = False
         self._was_conversing = False
         self._next_turn = QTimer(self)
         self._next_turn.setSingleShot(True)
@@ -227,7 +235,7 @@ class MainWindow(QMainWindow):
 
         # GlobalHotkeyManager
         if self.hotkey_manager is not None:
-            self.hotkey_manager.hotkey_triggered.connect(self.trigger_voice_command)
+            self.hotkey_manager.hotkey_triggered.connect(self.handle_hotkey_pressed)
             self.hotkey_manager.registration_failed.connect(self._on_hotkey_failed)
             self.hotkey_manager.registration_succeeded.connect(self._on_hotkey_succeeded)
 
@@ -246,7 +254,7 @@ class MainWindow(QMainWindow):
         # FloatingAvatarWidget
         if self.floating_avatar is not None:
             self.floating_avatar.set_audio_source(self.orchestrator)
-            self.floating_avatar.listen_requested.connect(self.trigger_voice_command)
+            self.floating_avatar.listen_requested.connect(self.handle_avatar_click)
             self.floating_avatar.conversation_requested.connect(self.toggle_conversation)
             self.floating_avatar.interrupt_requested.connect(self._interrupt_speech)
             self.floating_avatar.bubble.writing_cancelled.connect(self._interrupt_speech)
@@ -354,7 +362,11 @@ class MainWindow(QMainWindow):
         busy = self.worker.is_busy()
         if not busy:
             self._followup_capture = None
-        self.wake_listener.set_paused(active or busy or self._followup_request is not None)
+            if self.floating_avatar is not None:
+                self.floating_avatar.stop_countdown()
+        self.wake_listener.set_paused(
+            active or busy or self._followup_request is not None or self._followup_capture is not None
+        )
         view = self.status_view
         if self._was_conversing and not active:
             view.confirmation_card.hide()
@@ -378,6 +390,10 @@ class MainWindow(QMainWindow):
             view.conversation_button.setText("Parar ditado")
         if self.floating_avatar is not None:
             self.floating_avatar.set_conversation_active(active)
+        if not busy and self._restart_voice_after_interrupt:
+            self._restart_voice_after_interrupt = False
+            self.trigger_voice_command()
+            return
         if not busy and self._typed_turn is not None:
             submit, args = self._typed_turn
             self._typed_turn = None
@@ -390,7 +406,10 @@ class MainWindow(QMainWindow):
     @Slot(str)
     def _allow_manual_turn(self, state: str) -> None:
         if (self.orchestrator.conversation_active or self._followup_capture is not None) and self.worker.is_busy():
-            listening = state == "listening" and self._typed_turn is None
+            listening = (
+                state in (AssistantState.LISTENING.value, AssistantState.AWAITING_FOLLOWUP.value)
+                and self._typed_turn is None
+            )
             view = self.status_view
             for widget in (view.vision_button, view.send_button, view.command_input, view.confirm_button,
                            view.cancel_confirm_button, view.clarification_send_button):
@@ -412,8 +431,19 @@ class MainWindow(QMainWindow):
             if request.expects_reply and not request.retry_listening:
                 self._question_count += 1
                 self._followup_capture = QuestionCapture()
+                duration_s = float(self.orchestrator.config.followup_question_timeout_s)
+            elif request.status in {"awaiting_confirmation", "awaiting_clarification"}:
+                self._followup_capture = PromptFollowupCapture()
+                duration_s = float(self.orchestrator.config.followup_question_timeout_s)
+            elif self.orchestrator.config.followup_enabled:
+                self._followup_capture = FollowupCapture()
+                duration_s = float(self.orchestrator.config.followup_timeout_s)
             else:
                 self._followup_capture = threading.Event()
+                duration_s = 0.0
+            self.wake_listener.set_paused(True)
+            if self.floating_avatar is not None and duration_s > 0:
+                self.floating_avatar.start_countdown(duration_s)
             self.worker.submit_voice(speak=not self.orchestrator.silent_mode,
                                      followup=self._followup_capture)
             return
@@ -437,6 +467,66 @@ class MainWindow(QMainWindow):
             self.wake_listener.set_paused(self.worker.is_busy() or self.orchestrator.conversation_active)
         if self._followup_capture is not None:
             self._followup_capture.set()
+        if self.floating_avatar is not None:
+            self.floating_avatar.stop_countdown()
+
+    @Slot()
+    def handle_hotkey_pressed(self) -> None:
+        """Comportamento contextual do atalho global (Ctrl+Alt+Space)."""
+        if self._is_shut_down or self.orchestrator.conversation_active:
+            return
+        state = self.orchestrator.state
+        cfg = self.orchestrator.config
+        in_followup = (
+            state == AssistantState.AWAITING_FOLLOWUP
+            or self._followup_request is not None
+            or self._followup_capture is not None
+        )
+        if in_followup:
+            if not cfg.interrupt_by_hotkey:
+                return
+            was_busy = self.worker.is_busy()
+            self._cancel_followup()
+            if was_busy:
+                self._restart_voice_after_interrupt = True
+            else:
+                self.trigger_voice_command()
+            return
+        if self.worker.is_busy():
+            if not cfg.interrupt_by_hotkey:
+                return
+            self._restart_voice_after_interrupt = True
+            self._interrupt_speech()
+            if state == AssistantState.LISTENING:
+                self.orchestrator.interrupt_listening()
+            return
+        self.trigger_voice_command()
+
+    @Slot()
+    def handle_avatar_click(self) -> None:
+        """Comportamento contextual do clique no avatar flutuante."""
+        if self._is_shut_down or self.orchestrator.conversation_active:
+            return
+        state = self.orchestrator.state
+        cfg = self.orchestrator.config
+        in_followup = (
+            state == AssistantState.AWAITING_FOLLOWUP
+            or self._followup_request is not None
+            or self._followup_capture is not None
+        )
+        if in_followup:
+            self._cancel_followup()
+            if self.floating_avatar is not None:
+                self.floating_avatar.set_state(AssistantState.IDLE)
+            self.status_view.set_state(AssistantState.IDLE)
+            return
+        if self.worker.is_busy():
+            if not cfg.interrupt_by_avatar:
+                return
+            self._restart_voice_after_interrupt = True
+            self._interrupt_speech()
+            return
+        self.trigger_voice_command()
 
     def _manual_reply(self) -> bool:
         self._cancel_followup()
@@ -489,6 +579,7 @@ class MainWindow(QMainWindow):
         cfg = self.orchestrator.config
         self.floating_avatar.set_bubbles_enabled(cfg.speech_bubbles_enabled)
         self.floating_avatar.set_silent_mode(self.orchestrator.silent_mode)
+        self.floating_avatar.set_countdown_enabled(cfg.followup_countdown_ring)
         if cfg.floating_avatar_enabled:
             self.floating_avatar.show()
         else:
@@ -576,14 +667,32 @@ class MainWindow(QMainWindow):
         config = self.orchestrator.config
         question = (result.expects_reply and not result.retry_listening and config.followup_enabled
                     and self._question_count < config.followup_limit)
-        if ((waiting or retry or question) and not self.orchestrator.conversation_active
-                and result.transcript is not None and not self._followup_blocked
-                and self._typed_turn is None and not self._is_shut_down):
+        normal_followup = (
+            config.followup_enabled
+            and not result.end_session
+            and not result.retry_listening
+            and result.status in {"executed", "reply", "ok", "success"}
+        )
+        if result.end_session:
+            self._followup_request = None
+            self._next_turn.stop()
+            if self.orchestrator.conversation_active:
+                self.toggle_conversation()
+        elif (
+            (waiting or retry or question or normal_followup)
+            and not self.orchestrator.conversation_active
+            and result.transcript is not None
+            and not self._followup_blocked
+            and self._typed_turn is None
+            and not self._is_shut_down
+        ):
             self._followup_request = result
         if (result.status == "execution_error" and result.transcript is None
                 and self.orchestrator.conversation_active):
             self.toggle_conversation()
         if result.status == "silence":
+            self._followup_request = None
+            self._next_turn.stop()
             return
         self.status_view.apply_result(result)
         self.history_view.refresh()

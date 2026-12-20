@@ -360,8 +360,12 @@ class OllamaInterpreter(CommandInterpreter):
 
         if kind == "reply" and "message" in parsed:
             flag = parsed.get("expects_reply")
-            return DirectReply(message=str(parsed["message"]),
-                               expects_reply=flag if isinstance(flag, bool) else None)
+            end_flag = parsed.get("end_session")
+            return DirectReply(
+                message=str(parsed["message"]),
+                expects_reply=flag if isinstance(flag, bool) else None,
+                end_session=bool(end_flag) if isinstance(end_flag, bool) else False,
+            )
 
         if "message" in parsed and len(parsed) == 1:
             return DirectReply(message=str(parsed["message"]))

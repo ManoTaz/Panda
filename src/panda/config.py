@@ -12,7 +12,15 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 logger = logging.getLogger("panda.config")
 
 OVERRIDABLE_SETTING_KEYS: tuple[str, ...] = (
-    "followup_enabled", "followup_context", "followup_wait_s", "followup_limit",
+    "followup_enabled",
+    "followup_timeout_s",
+    "followup_question_timeout_s",
+    "proactivity_level",
+    "farewell_ends_session",
+    "followup_countdown_ring",
+    "interrupt_by_avatar",
+    "interrupt_by_hotkey",
+    "followup_context", "followup_wait_s", "followup_limit",
     "conversation_timeout_s",
     "conversation_temporary",
     "conversation_roots",
@@ -109,6 +117,13 @@ class PandaConfig(BaseModel):
     context_window_turns: int = Field(default=8, ge=1)
     conversation_timeout_s: int = Field(default=60, ge=10, le=600)
     followup_enabled: bool = True
+    followup_timeout_s: float = Field(default=5.0, ge=1.0, le=30.0)
+    followup_question_timeout_s: float = Field(default=10.0, ge=2.0, le=60.0)
+    proactivity_level: Literal["discreta", "equilibrada", "proativa"] = "equilibrada"
+    farewell_ends_session: bool = True
+    followup_countdown_ring: bool = True
+    interrupt_by_avatar: bool = True
+    interrupt_by_hotkey: bool = True
     followup_context: bool = True
     followup_wait_s: int = Field(default=10, ge=2, le=30)
     followup_limit: int = Field(default=5, ge=1, le=10)

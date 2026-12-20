@@ -29,7 +29,7 @@ from panda.vision import Request as VisionRequest
 from panda import desktop_input, research
 from panda.documents import save_document
 from panda.audio.base import AudioCaptureBackend, AudioCaptureError
-from panda.audio.capture import create_audio_capture
+from panda.audio.capture import QtAudioCapture, SoundDeviceCapture, create_audio_capture
 from panda.ai.personality import load_personality
 from panda.ai.conversation import smart_dictation, spoken, voice_request
 from panda import writing, writing_input, verification
@@ -72,14 +72,75 @@ class AssistantState(str, Enum):
     INTERPRETING = "interpreting"
     VISION = "vision"
     RESEARCH = "research"
+    AWAITING_FOLLOWUP = "awaiting_followup"
     AWAITING_CONFIRMATION = "awaiting_confirmation"
     AWAITING_CLARIFICATION = "awaiting_clarification"
     EXECUTING = "executing"
     RESPONDING = "responding"
 
 
-class QuestionCapture(threading.Event):
+class FollowupCapture(threading.Event):
+    """Cancellable short follow-up capture window after a normal assistant reply."""
+
+
+class PromptFollowupCapture(FollowupCapture):
+    """Cancellable follow-up window for confirmation/clarification prompts (question timeout)."""
+
+
+class QuestionCapture(FollowupCapture):
     """Cancellable voice turn following a conversational question."""
+
+
+EXACT_FAREWELL_PHRASES: frozenset[str] = frozenset({
+    "e isso",
+    "era so isso",
+    "era isso",
+    "so isso",
+    "pode descansar",
+    "obrigado panda",
+    "obrigada panda",
+    "obrigado",
+    "obrigada",
+    "valeu",
+    "valeu panda",
+    "pode encerrar",
+    "ate mais",
+    "nao preciso de mais nada",
+    "encerrar chamado",
+    "tchau",
+    "tchau panda",
+    "flw",
+    "falou",
+})
+
+
+def is_exact_farewell(text: str) -> bool:
+    """Detect short farewells strictly by exact normalized phrase match (never substring)."""
+    norm = normalize_phrase(text)
+    if not norm:
+        return False
+    for prefix in ("ei panda ", "ok panda ", "panda "):
+        if norm.startswith(prefix):
+            norm = norm.removeprefix(prefix).strip()
+            break
+    return norm in EXACT_FAREWELL_PHRASES
+
+
+_NOISE_ONLY_PHRASES: frozenset[str] = frozenset({
+    "hum", "humm", "hmmm", "hm", "hmm", "ahn", "ahnn", "ah", "eh",
+    "uh", "uhm", "mm", "mmm", "ha", "haa",
+})
+
+
+def is_noise_only(text: str) -> bool:
+    """Return True for empty, punctuation-only, sub-2-alnum, or pure hesitation utterances."""
+    norm = normalize_phrase(text)
+    if not norm:
+        return True
+    alnum_count = sum(1 for ch in norm if ch.isalnum())
+    if alnum_count < 2:
+        return True
+    return norm in _NOISE_ONLY_PHRASES
 
 
 def expects_answer(reply: DirectReply) -> bool:
@@ -122,6 +183,7 @@ class PipelineResult(BaseModel):
 
     retry_listening: bool = False
     expects_reply: bool = False
+    end_session: bool = False
     sources: list[tuple[str, str]] = Field(default_factory=list)
     error_message: str | None = None
     history_id: int | None = None
@@ -478,6 +540,7 @@ class PandaOrchestrator:
         return InterpretationContext(
             personality=load_personality(self.config.data_dir) if local else "",
             conversation_active=self.conversation_active,
+            proactivity_level=self.config.proactivity_level,
             user_text=user_text,
             recent_turns=self.context_window.get_recent_turns() if use_context else [],
             preferences=preferences,
@@ -523,12 +586,17 @@ class PandaOrchestrator:
             self._capture_cancel.clear()
         elif followup.is_set():
             return PipelineResult(state=self.state, status="silence", message="")
-        self._set_state(AssistantState.LISTENING)
+        is_question = isinstance(followup, QuestionCapture)
+        is_followup_window = isinstance(followup, FollowupCapture)
+        if is_followup_window:
+            self._set_state(AssistantState.AWAITING_FOLLOWUP)
+        else:
+            self._set_state(AssistantState.LISTENING)
         if not self._custom_stt and isinstance(self.stt_engine, FasterWhisperSTT):
             self.stt_engine.warm_up_local()
         try:
             limit = self.config.audio_max_seconds
-            self._turn.question = isinstance(followup, QuestionCapture)
+            self._turn.question = is_question
             if followup is not None and not self._turn.question:
                 limit = min(limit, 8.0)
             if self.conversation_active:
@@ -540,11 +608,28 @@ class PandaOrchestrator:
                 self.audio_capture.cancel_event = followup if followup is not None else (
                     self._capture_cancel if self._turn.session else None
                 )
-            audio = self.audio_capture.capture_utterance(
-                max_seconds=limit,
-                **({"start_timeout_s": self.config.followup_wait_s} if self._turn.question else {}),
-                silence_timeout_s=self.config.audio_silence_timeout_s,
-            )
+            if hasattr(self.audio_capture, "on_speech_start"):
+                if is_followup_window:
+                    def _on_speech_start() -> None:
+                        if self.state == AssistantState.AWAITING_FOLLOWUP:
+                            self._set_state(AssistantState.LISTENING)
+                    self.audio_capture.on_speech_start = _on_speech_start
+                else:
+                    self.audio_capture.on_speech_start = None
+            start_timeout: float | None = None
+            if is_question or isinstance(followup, PromptFollowupCapture):
+                start_timeout = float(self.config.followup_question_timeout_s)
+            elif is_followup_window:
+                start_timeout = float(self.config.followup_timeout_s)
+            try:
+                audio = self.audio_capture.capture_utterance(
+                    max_seconds=limit,
+                    **({"start_timeout_s": start_timeout} if start_timeout is not None else {}),
+                    silence_timeout_s=self.config.audio_silence_timeout_s,
+                )
+            finally:
+                if hasattr(self.audio_capture, "on_speech_start"):
+                    self.audio_capture.on_speech_start = None
         except Exception as exc:
             msg = f"Falha ao capturar áudio do microfone: {exc}"
             history_id = self._record(
@@ -571,6 +656,16 @@ class PandaOrchestrator:
         if self._cancelled():
             return self._stopped()
         if (followup if followup is not None else self._capture_cancel).is_set():
+            self._set_state(AssistantState.IDLE)
+            return PipelineResult(state=self.state, status="silence", message="")
+        if (
+            is_followup_window
+            and (
+                isinstance(self.audio_capture, (SoundDeviceCapture, QtAudioCapture))
+                or getattr(self.audio_capture, "supports_silence_timeout", False) is True
+            )
+            and not audio.to_pcm_bytes()
+        ):
             self._set_state(AssistantState.IDLE)
             return PipelineResult(state=self.state, status="silence", message="")
         self._set_state(AssistantState.TRANSCRIBING)
@@ -664,6 +759,9 @@ class PandaOrchestrator:
             "obrigada", "deixa pra la", "cancelar", "so isso", "era so isso", "pode encerrar",
         }:
             return self._research_reply("Tudo bem.", speak, transcript=transcript)
+        if not self.dictating and is_noise_only(transcript):
+            self._set_state(AssistantState.IDLE)
+            return PipelineResult(state=AssistantState.IDLE, status="silence", message="")
         return self._process_text_internal(
             text=transcript,
             source="voice",
@@ -752,6 +850,32 @@ class PandaOrchestrator:
         }:
             self.stop_conversation()
             return self._stopped()
+
+        # Camada 1 — Despedida instantânea (0 ms, correspondência exata, sem chamar Ollama)
+        if (
+            self.config.farewell_ends_session
+            and self.confirmation_gate.get_active() is None
+            and is_exact_farewell(cleaned)
+        ):
+            if self.conversation_active:
+                self.stop_conversation()
+                return self._stopped()
+            msg = "Tá bom, qualquer coisa me chama!"
+            self._set_state(AssistantState.RESPONDING)
+            self._speak_safely(msg, speak=speak)
+            self._set_state(AssistantState.IDLE)
+            return PipelineResult(
+                state=AssistantState.IDLE,
+                status="reply",
+                transcript=transcript,
+                message=msg,
+                expects_reply=False,
+                end_session=True,
+            )
+
+        if not self.dictating and source == "voice" and is_noise_only(cleaned):
+            self._set_state(AssistantState.IDLE)
+            return PipelineResult(state=AssistantState.IDLE, status="silence", message="")
 
         # 1. Handle expired confirmation if any
         expired = self.confirmation_gate.pop_expired()
@@ -1050,8 +1174,9 @@ class PandaOrchestrator:
                 status="reply",
                 transcript=transcript,
                 message=interpretation.message,
-                expects_reply=expects_answer(interpretation),
-                retry_listening=normalize_phrase(interpretation.message).endswith(
+                expects_reply=False if interpretation.end_session else expects_answer(interpretation),
+                end_session=bool(interpretation.end_session),
+                retry_listening=False if interpretation.end_session else normalize_phrase(interpretation.message).endswith(
                     ("pode repetir", "poderia repetir", "pode repetir por favor",
                      "pode repetir o comando", "pode falar de novo")
                 ),

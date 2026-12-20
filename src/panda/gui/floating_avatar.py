@@ -19,6 +19,7 @@ _STATE_TOOLTIPS: dict[AssistantState, str] = {
     AssistantState.TRANSCRIBING: "Panda — Transcrevendo...",
     AssistantState.INTERPRETING: "Panda — Pensando...",
     AssistantState.EXECUTING: "Panda — Executando...",
+    AssistantState.AWAITING_FOLLOWUP: "Panda — Aguardando complemento...",
     AssistantState.AWAITING_CONFIRMATION: "Panda — Aguardando confirmação",
     AssistantState.AWAITING_CLARIFICATION: "Panda — Aguardando esclarecimento",
     AssistantState.RESPONDING: "Panda — Respondendo...",
@@ -59,6 +60,9 @@ class FloatingAvatarWidget(QWidget):
         self._state: AssistantState = AssistantState.IDLE
         self._silent_mode: bool = False
         self._bubbles_enabled: bool = True
+        self._countdown_enabled: bool = True
+        self._countdown_duration: float = 0.0
+        self._countdown_deadline: float = 0.0
         self._positioned: bool = False
         self._drag_start_global: QPoint | None = None
         self._drag_origin_pos: QPoint | None = None
@@ -115,6 +119,30 @@ class FloatingAvatarWidget(QWidget):
         if not self._bubbles_enabled:
             self.bubble.hide()
 
+    def set_countdown_enabled(self, enabled: bool) -> None:
+        self._countdown_enabled = bool(enabled)
+        if not self._countdown_enabled:
+            self.stop_countdown()
+
+    def start_countdown(self, duration_s: float) -> None:
+        dur = max(0.1, float(duration_s))
+        self._countdown_duration = dur
+        self._countdown_deadline = time.monotonic() + dur
+        if self.isVisible():
+            self._clock.start(40)
+        self.update()
+
+    def stop_countdown(self) -> None:
+        self._countdown_duration = 0.0
+        self._countdown_deadline = 0.0
+        self.update()
+
+    def countdown_fraction(self) -> float | None:
+        if not self._countdown_enabled or self._countdown_duration <= 0.0:
+            return None
+        remaining = max(0.0, self._countdown_deadline - time.monotonic())
+        return min(1.0, remaining / self._countdown_duration)
+
     def set_conversation_active(self, active: bool) -> None:
         self._conversation_active = active
         self._action_conversation.setText("Encerrar conversa" if active else "Iniciar conversa")
@@ -129,6 +157,9 @@ class FloatingAvatarWidget(QWidget):
     def set_state(self, state: AssistantState) -> None:
         state = AssistantState(state)
         self._state = state
+        if state != AssistantState.AWAITING_FOLLOWUP:
+            self._countdown_duration = 0.0
+            self._countdown_deadline = 0.0
         if self.isVisible():
             self._clock.start(100 if state == AssistantState.IDLE else 40)
         self._action_interrupt.setEnabled(state == AssistantState.RESPONDING)
@@ -315,8 +346,16 @@ class FloatingAvatarWidget(QWidget):
         level = getattr(source.audio_capture, "input_level", 0.0) if source and self._state == AssistantState.LISTENING else 0
         if not isinstance(level, (float, int)):
             level = 0
+        countdown = self.countdown_fraction() if self._state == AssistantState.AWAITING_FOLLOWUP else None
         with QPainter(self) as painter:
-            draw_avatar(painter, self._state, time.monotonic()-self._start, level, self._conversation_active)
+            draw_avatar(
+                painter,
+                self._state,
+                time.monotonic() - self._start,
+                level,
+                self._conversation_active,
+                countdown=countdown,
+            )
 
 
 __all__ = ["FloatingAvatarWidget", "SpeechBubblePopup"]

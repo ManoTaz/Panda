@@ -8,6 +8,7 @@ from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QFrame,
@@ -102,6 +103,53 @@ class PreferencesView(QWidget):
         )
         form.addRow("Segurança:", self.confirm_close_app_checkbox)
 
+        # Fase 1.75: controles principais de continuidade
+        self.followup_enabled_checkbox = QCheckBox(
+            "Manter escuta aberta após responder (um chamado, várias instruções)"
+        )
+        form.addRow("Escuta complementar automática:", self.followup_enabled_checkbox)
+
+        self.followup_timeout_spin = QDoubleSpinBox()
+        self.followup_timeout_spin.setRange(1.0, 30.0)
+        self.followup_timeout_spin.setSingleStep(0.5)
+        self.followup_timeout_spin.setSuffix(" s")
+        form.addRow("Tempo de espera (s):", self.followup_timeout_spin)
+
+        self.proactivity_combo = QComboBox()
+        self.proactivity_combo.addItems(["discreta", "equilibrada", "proativa"])
+        form.addRow("Nível de proatividade:", self.proactivity_combo)
+
+        self.advanced_toggle_button = QPushButton("Opções avançadas de continuidade ▸")
+        self.advanced_toggle_button.setCheckable(True)
+        self.advanced_toggle_button.toggled.connect(self._toggle_advanced_continuity)
+        form.addRow("", self.advanced_toggle_button)
+
+        self.advanced_continuity_panel = QWidget()
+        adv_form = QFormLayout(self.advanced_continuity_panel)
+        adv_form.setContentsMargins(0, 4, 0, 4)
+        adv_form.setSpacing(8)
+
+        self.followup_question_timeout_spin = QDoubleSpinBox()
+        self.followup_question_timeout_spin.setRange(2.0, 60.0)
+        self.followup_question_timeout_spin.setSingleStep(1.0)
+        self.followup_question_timeout_spin.setSuffix(" s")
+        adv_form.addRow("Tempo de espera para perguntas:", self.followup_question_timeout_spin)
+
+        self.farewell_ends_session_checkbox = QCheckBox("Despedidas curtas encerram o chamado imediatamente")
+        adv_form.addRow("Despedidas:", self.farewell_ends_session_checkbox)
+
+        self.followup_countdown_ring_checkbox = QCheckBox("Exibir anel de contagem regressiva no avatar")
+        adv_form.addRow("Avatar:", self.followup_countdown_ring_checkbox)
+
+        self.interrupt_by_hotkey_checkbox = QCheckBox("Atalho global interrompe fala/espera e inicia escuta")
+        adv_form.addRow("Interrupção (atalho):", self.interrupt_by_hotkey_checkbox)
+
+        self.interrupt_by_avatar_checkbox = QCheckBox("Clique no avatar interrompe fala ou encerra espera")
+        adv_form.addRow("Interrupção (avatar):", self.interrupt_by_avatar_checkbox)
+
+        self.advanced_continuity_panel.hide()
+        form.addRow("", self.advanced_continuity_panel)
+
         self.spotify_client_id_input = QLineEdit()
         self.spotify_client_id_input.setPlaceholderText("Client ID do app no Spotify Developer")
         form.addRow("Spotify Client ID:", self.spotify_client_id_input)
@@ -164,6 +212,11 @@ class PreferencesView(QWidget):
         self.save_button.clicked.connect(self.save_preferences)
         btn_row.addWidget(self.save_button)
         root.addLayout(btn_row)
+
+    def _toggle_advanced_continuity(self, checked: bool) -> None:
+        self.advanced_continuity_panel.setVisible(bool(checked))
+        arrow = "▾" if checked else "▸"
+        self.advanced_toggle_button.setText(f"Opções avançadas de continuidade {arrow}")
 
     def _set_feedback(self, text: str, kind: str = "success") -> None:
         obj_name = {
@@ -228,11 +281,20 @@ class PreferencesView(QWidget):
         for directory in prefs.get("local_music_dirs", []):
             self._add_dir_item(str(directory))
 
-        self.confirm_close_app_checkbox.setChecked(
-            bool(self._orchestrator.config.confirm_close_app)
-        )
-        self.spotify_client_id_input.setText(self._orchestrator.config.spotify_client_id)
-        self.spotify_redirect_uri_input.setText(self._orchestrator.config.spotify_redirect_uri)
+        cfg = self._orchestrator.config
+        self.confirm_close_app_checkbox.setChecked(bool(cfg.confirm_close_app))
+        self.followup_enabled_checkbox.setChecked(bool(cfg.followup_enabled))
+        self.followup_timeout_spin.setValue(float(cfg.followup_timeout_s))
+        proact_idx = self.proactivity_combo.findText(str(cfg.proactivity_level))
+        if proact_idx >= 0:
+            self.proactivity_combo.setCurrentIndex(proact_idx)
+        self.followup_question_timeout_spin.setValue(float(cfg.followup_question_timeout_s))
+        self.farewell_ends_session_checkbox.setChecked(bool(cfg.farewell_ends_session))
+        self.followup_countdown_ring_checkbox.setChecked(bool(cfg.followup_countdown_ring))
+        self.interrupt_by_hotkey_checkbox.setChecked(bool(cfg.interrupt_by_hotkey))
+        self.interrupt_by_avatar_checkbox.setChecked(bool(cfg.interrupt_by_avatar))
+        self.spotify_client_id_input.setText(cfg.spotify_client_id)
+        self.spotify_redirect_uri_input.setText(cfg.spotify_redirect_uri)
         self._refresh_spotify_status()
 
     def _get_spotify_oauth_client(self) -> SpotifyOAuthClient:
@@ -313,6 +375,14 @@ class PreferencesView(QWidget):
                 "default_music_service": music_service,
                 "local_music_dirs": music_dirs,
                 "confirm_close_app": self.confirm_close_app_checkbox.isChecked(),
+                "followup_enabled": self.followup_enabled_checkbox.isChecked(),
+                "followup_timeout_s": float(self.followup_timeout_spin.value()),
+                "followup_question_timeout_s": float(self.followup_question_timeout_spin.value()),
+                "proactivity_level": self.proactivity_combo.currentText() or "equilibrada",
+                "farewell_ends_session": self.farewell_ends_session_checkbox.isChecked(),
+                "followup_countdown_ring": self.followup_countdown_ring_checkbox.isChecked(),
+                "interrupt_by_hotkey": self.interrupt_by_hotkey_checkbox.isChecked(),
+                "interrupt_by_avatar": self.interrupt_by_avatar_checkbox.isChecked(),
                 "spotify_client_id": spotify_client_id,
                 "spotify_redirect_uri": spotify_redirect_uri,
             }

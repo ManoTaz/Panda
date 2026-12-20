@@ -72,7 +72,7 @@ def test_wake_word_asks_then_listens_without_conversation(window):
     window.wake_listener.command_detected.emit("Toca minha playlist")
     wait_for(lambda: window.status_view.response_display.toPlainText() == "Entendi.")
     assert "Treino" in orch.interpreter.interpret.call_args.args[0].user_text
-    assert not window._next_turn.isActive() and not orch.conversation_active
+    assert not orch.conversation_active
     orch.audio_capture.capture_utterance.assert_called_once()
 
 

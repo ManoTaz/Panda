@@ -6,6 +6,8 @@ import inspect
 import io
 import logging
 import math
+import re
+import unicodedata
 from collections import deque
 from collections.abc import Callable, Iterable
 from concurrent.futures import Future
@@ -24,10 +26,51 @@ if TYPE_CHECKING:
 
 
 DEFAULT_WHISPER_INITIAL_PROMPT = (
-    "Comandos de voz em português brasileiro para o assistente Panda: "
-    "abrir aplicativo, fechar, minimizar, maximizar, navegador, Chrome, Edge, "
-    "Spotify, YouTube, Google, volume, silenciar, pesquisar, rotina, bloquear."
+    "Panda, Spotify, YouTube, Chrome, Edge, Discord, Ruby, volume, rotina."
 )
+
+_LEGACY_PROMPT_FRAGMENT = "comandos de voz em portugues brasileiro para o assistente panda"
+
+_KNOWN_WHISPER_HALLUCINATIONS: frozenset[str] = frozenset({
+    "obrigado por assistir",
+    "obrigada por assistir",
+    "legendas pela comunidade",
+    "legendas pela comunidade amara org",
+    "inscreva se no canal",
+    "inscreva se",
+    "amara org",
+    _LEGACY_PROMPT_FRAGMENT,
+})
+
+_NON_ALNUM_RE = re.compile(r"[^\w\s]", re.UNICODE)
+
+
+def _normalize_stt_text(text: str) -> str:
+    nfkd = unicodedata.normalize("NFKD", text or "")
+    stripped = "".join(ch for ch in nfkd if not unicodedata.combining(ch)).casefold()
+    stripped = _NON_ALNUM_RE.sub(" ", stripped)
+    return " ".join(stripped.split())
+
+
+def is_whisper_hallucination(text: str, initial_prompt: str | None = None) -> bool:
+    """Detect Whisper silence hallucinations (prompt echoes and classic pt-BR artifacts)."""
+    norm_text = _normalize_stt_text(text)
+    if not norm_text:
+        return False
+    if norm_text in _KNOWN_WHISPER_HALLUCINATIONS:
+        return True
+    if _LEGACY_PROMPT_FRAGMENT in norm_text:
+        return True
+    if initial_prompt:
+        norm_prompt = _normalize_stt_text(initial_prompt)
+        if norm_prompt:
+            if norm_text == norm_prompt:
+                return True
+            if len(norm_text) >= 12 and (
+                norm_prompt.startswith(norm_text) or norm_text in norm_prompt
+            ):
+                return True
+    return False
 
 
 class FasterWhisperSTT(SpeechToTextEngine):
@@ -225,6 +268,9 @@ class FasterWhisperSTT(SpeechToTextEngine):
             logprobs: list[float] = []
 
             for seg in segments_iter:
+                no_speech_prob = getattr(seg, "no_speech_prob", None)
+                if isinstance(no_speech_prob, (int, float)) and float(no_speech_prob) > 0.6:
+                    continue
                 seg_text = str(getattr(seg, "text", "")).strip()
                 if seg_text:
                     texts.append(seg_text)
@@ -243,6 +289,13 @@ class FasterWhisperSTT(SpeechToTextEngine):
         except Exception as exc:
             raise STTUnavailableError(f"Erro durante transcrição Whisper: {exc}") from exc
 
+        full_text = " ".join(texts).strip()
+        if is_whisper_hallucination(full_text, self.initial_prompt):
+            logging.getLogger(__name__).info("Descartando alucinação do Whisper: %r", full_text)
+            full_text = ""
+            segments_list = []
+            logprobs = []
+
         confidence: float | None = None
         if logprobs:
             mean_lp = sum(logprobs) / len(logprobs)
@@ -253,7 +306,7 @@ class FasterWhisperSTT(SpeechToTextEngine):
         duration_ms = audio.duration_ms or int(duration_s * 1000)
 
         return TranscriptionResult(
-            text=" ".join(texts).strip(),
+            text=full_text,
             language=detected_lang,
             duration_ms=duration_ms,
             segments=segments_list,

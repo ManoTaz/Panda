@@ -10,7 +10,8 @@ MINT = "#70f4b1"
 INK = "#10141f"
 COLORS = {
     State.IDLE: MINT, State.LISTENING: "#47e5f6", State.TRANSCRIBING: "#37b8ff",
-    State.INTERPRETING: "#c1a0ff", State.AWAITING_CONFIRMATION: "#ffd174",
+    State.INTERPRETING: "#c1a0ff", State.AWAITING_FOLLOWUP: "#2de2d6",
+    State.AWAITING_CONFIRMATION: "#ffd174",
     State.AWAITING_CLARIFICATION: "#ffe560", State.EXECUTING: "#32baff",
     State.RESPONDING: MINT,
     State.VISION: "#36cecf",
@@ -87,6 +88,10 @@ def badge(p: QPainter, state: State, t: float):
     elif state == State.INTERPRETING:
         for i in range(3):
             _dot(p, i*5-5, -2*max(0, sin(6*t-i)), 1.7, 1.7, INK)
+    elif state == State.AWAITING_FOLLOWUP:
+        for i in range(3):
+            r = 2.0 + 0.5 * max(0, sin(5 * t - i * 1.4))
+            _dot(p, i * 5 - 5, 0, r, r, INK)
     elif state == State.AWAITING_CONFIRMATION:
         p.setPen(_pen(INK, 2.6))
         p.drawPolyline([QPointF(-5, -1), QPointF(-1, 3), QPointF(5, -4)])
@@ -106,23 +111,36 @@ def badge(p: QPainter, state: State, t: float):
     p.restore()
 
 
-def draw_avatar(p: QPainter, state: State, t: float, level: float, conversation: bool):
+def draw_avatar(
+    p: QPainter,
+    state: State,
+    t: float,
+    level: float,
+    conversation: bool,
+    countdown: float | None = None,
+):
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     pulse = (1 + sin(6*t)) / 2
     ring = QColor(MINT)
     if state == State.LISTENING:
         ring = QColor(COLORS[state])
         _dot(p, 42, 44, 39+3*level, 39+3*level, QColor(60, 220, 254, int(40+85*level)))
+    elif state == State.AWAITING_FOLLOWUP:
+        ring = QColor(COLORS[state])
     p.setPen(_pen(ring, 2.1 + (level*2 if state == State.LISTENING else 0)))
     p.setBrush(QColor("#121c29"))
     p.drawEllipse(QPointF(42,44), 36.5, 36.5)
+    if state == State.AWAITING_FOLLOWUP and countdown is not None and countdown > 0.0:
+        frac = max(0.0, min(1.0, float(countdown)))
+        p.setPen(_pen(COLORS[State.AWAITING_FOLLOWUP], 3.2))
+        p.drawArc(QRectF(2.5, 4.5, 79, 79), 90 * 16, -int(frac * 360 * 16))
     if conversation:
         p.setPen(_pen("#75e9ff", 2))
         p.drawArc(QRectF(2,4,80,80), int(55*t*16), 100*16)
     p.save()
     p.translate(42, 44)
-    if state == State.AWAITING_CLARIFICATION:
-        p.rotate(-10)
+    if state in (State.AWAITING_CLARIFICATION, State.AWAITING_FOLLOWUP):
+        p.rotate(-10 if state == State.AWAITING_CLARIFICATION else -5)
     for sign in (-1, 1):
         x = sign*23
         _dot(p,x,-23,12.6,12.6, _gradient(x-5,-31,21,"#646b79","#212634","#090e18"))
@@ -158,7 +176,7 @@ def draw_avatar(p: QPainter, state: State, t: float, level: float, conversation:
         if state in (State.EXECUTING, State.AWAITING_CONFIRMATION, State.TRANSCRIBING):
             y = -9 if state == State.EXECUTING else -15 if state == State.AWAITING_CONFIRMATION else -10
             _curve(p,(x-sign*5,y+3),(x,y+1),(x+sign*4,y-2),2.5)
-        if state == State.AWAITING_CLARIFICATION and sign == -1:
+        if state in (State.AWAITING_CLARIFICATION, State.AWAITING_FOLLOWUP) and sign == -1:
             _curve(p,(x-3,-16),(x,-19),(x+4,-16),2.2)
     if state != State.IDLE:
         _dot(p,0,5,3.2,2.2,INK)
@@ -172,7 +190,7 @@ def draw_avatar(p: QPainter, state: State, t: float, level: float, conversation:
         p.setClipPath(smile)
         _dot(p,0,9+h,5,h*0.52,"#ff839c")
         p.restore()
-    elif state in (State.INTERPRETING, State.AWAITING_CLARIFICATION, State.LISTENING):
+    elif state in (State.INTERPRETING, State.AWAITING_CLARIFICATION, State.AWAITING_FOLLOWUP, State.LISTENING):
         _dot(p,0,12,2.7,3.1,INK)
         _dot(p,0,13.3,1.7,1.1,"#ff92ae")
     elif state == State.TRANSCRIBING:
