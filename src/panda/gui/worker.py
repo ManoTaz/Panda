@@ -21,7 +21,7 @@ class PipelineWorker(QObject):
     busy_changed = Signal(bool)
 
     _execute_text_sig = Signal(str, str, bool)
-    _execute_voice_sig = Signal(bool, bool)
+    _execute_voice_sig = Signal(bool, bool, object)
     _execute_confirm_sig = Signal(str, bool, bool)
 
     def __init__(self, orchestrator: PandaOrchestrator, parent: QObject | None = None) -> None:
@@ -75,12 +75,13 @@ class PipelineWorker(QObject):
         self._execute_text_sig.emit(text, source, speak)
         return True
 
-    def submit_voice(self, speak: bool = True, *, conversation: bool = False) -> bool:
+    def submit_voice(self, speak: bool = True, *, conversation: bool = False,
+                     followup: threading.Event | None = None) -> bool:
         """Enfileira captura de voz e processamento na thread do worker."""
         self.start()
         if not self._try_acquire_busy():
             return False
-        self._execute_voice_sig.emit(speak, conversation)
+        self._execute_voice_sig.emit(speak, conversation, followup)
         return True
 
     def submit_confirm(self, token: str, approved: bool, speak: bool = True) -> bool:
@@ -103,12 +104,15 @@ class PipelineWorker(QObject):
         finally:
             self._release_busy()
 
-    @Slot(bool, bool)
-    def _on_run_voice(self, speak: bool, conversation: bool) -> None:
+    @Slot(bool, bool, object)
+    def _on_run_voice(self, speak: bool, conversation: bool, followup: threading.Event | None) -> None:
         try:
             if conversation and not self._orchestrator.conversation_active:
                 return
-            result = self._orchestrator.process_voice_once(speak=speak)
+            if followup is None:
+                result = self._orchestrator.process_voice_once(speak=speak)
+            else:
+                result = self._orchestrator.process_voice_once(speak=speak, followup=followup)
             self.result_ready.emit(result)
         except Exception as exc:
             logger.exception("Erro ao processar comando de voz no worker")

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+
 from PySide6.QtCore import Qt, QTimer, Slot
 from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
@@ -18,11 +20,12 @@ from PySide6.QtWidgets import (
 )
 
 from panda.audio.wake_word import WakeWordListener
-from panda.core.orchestrator import PandaOrchestrator, PipelineResult
+from panda.core.orchestrator import AssistantState, PandaOrchestrator, PipelineResult
 from panda.gui.floating_avatar import FloatingAvatarWidget
 from panda.gui.hotkey import GlobalHotkeyManager
 from panda.gui.theme import build_app_stylesheet, create_panda_icon
 from panda.gui.tray import PandaTrayIcon
+from panda.gui.vision import VisionCapture
 from panda.gui.views import (
     AppsView,
     HistoryView,
@@ -33,6 +36,7 @@ from panda.gui.views import (
     VoiceAISettingsView,
 )
 from panda.gui.worker import PipelineWorker
+from panda.tts.kokoro_tts import KokoroTTSEngine
 
 
 class MainWindow(QMainWindow):
@@ -51,6 +55,8 @@ class MainWindow(QMainWindow):
     ) -> None:
         super().__init__(parent)
         self.orchestrator = orchestrator
+        if isinstance(orchestrator.tts_engine, KokoroTTSEngine) and not orchestrator.silent_mode:
+            orchestrator.tts_engine.preload()
         self.hotkey_manager = hotkey_manager
         self.mute_hotkey_manager = mute_hotkey_manager
         self.tray_icon = tray_icon
@@ -60,6 +66,9 @@ class MainWindow(QMainWindow):
         self._tray_notified = False
         self._is_shut_down = False
         self._typed_turn = None
+        self._followup_request: PipelineResult | None = None
+        self._followup_capture: threading.Event | None = None
+        self._followup_blocked = False
         self._was_conversing = False
         self._next_turn = QTimer(self)
         self._next_turn.setSingleShot(True)
@@ -74,6 +83,12 @@ class MainWindow(QMainWindow):
         self.resize(1060, 700)
         self.setMinimumSize(860, 560)
 
+        self.vision = VisionCapture(self)
+        self.cancel_vision_shortcut = QShortcut(QKeySequence("Esc"), self)
+        self.cancel_vision_shortcut.setContext(Qt.ApplicationShortcut)
+        self.cancel_vision_shortcut.setEnabled(False)
+        self.cancel_vision_shortcut.activated.connect(self._cancel_vision)
+        self.orchestrator.vision_capture = self.vision.capture
         self.worker = PipelineWorker(self.orchestrator)
         self.worker.start()
 
@@ -187,6 +202,7 @@ class MainWindow(QMainWindow):
 
         # PipelineWorker -> StatusView & HistoryView
         self.worker.state_changed.connect(self.status_view.set_state)
+        self.worker.state_changed.connect(self._update_vision_shortcut)
         self.worker.state_changed.connect(self._allow_manual_turn)
         self.worker.busy_changed.connect(self.status_view.set_busy)
         self.worker.busy_changed.connect(self._sync_conversation)
@@ -276,6 +292,7 @@ class MainWindow(QMainWindow):
             self._typed_turn = None
             self.orchestrator.stop_conversation()
         elif not self.worker.is_busy():
+            self._followup_request = None
             self.wake_listener.set_paused(True)
             self.orchestrator.start_conversation()
         self._sync_conversation()
@@ -288,7 +305,9 @@ class MainWindow(QMainWindow):
             return
         active = self.orchestrator.conversation_active
         busy = self.worker.is_busy()
-        self.wake_listener.set_paused(active or busy)
+        if not busy:
+            self._followup_capture = None
+        self.wake_listener.set_paused(active or busy or self._followup_request is not None)
         view = self.status_view
         if self._was_conversing and not active:
             view.confirmation_card.hide()
@@ -308,29 +327,40 @@ class MainWindow(QMainWindow):
         view.conversation_label.setText(f"Conversa ativa · {privacy}" if active else "Ctrl+Shift+C")
         if self.floating_avatar is not None:
             self.floating_avatar.set_conversation_active(active)
-        if active and not busy:
-            if self._typed_turn is not None:
-                submit, args = self._typed_turn
-                self._typed_turn = None
-                submit(*args)
-                return
-            # Give the speaker output and wake-word stream time to drain.
-            self._next_turn.start()
-        if not active:
+        if not busy and self._typed_turn is not None:
+            submit, args = self._typed_turn
             self._typed_turn = None
+            submit(*args)
+            return
+        if not busy and (active or self._followup_request is not None):
+            # Give the speaker output and wake-word stream time to drain.
+            self._next_turn.start(350 if active else 150)
 
     @Slot(str)
     def _allow_manual_turn(self, state: str) -> None:
-        if self.orchestrator.conversation_active and self.worker.is_busy():
+        if (self.orchestrator.conversation_active or self._followup_capture is not None) and self.worker.is_busy():
             listening = state == "listening" and self._typed_turn is None
             view = self.status_view
-            for widget in (view.send_button, view.command_input, view.confirm_button,
+            for widget in (view.vision_button, view.send_button, view.command_input, view.confirm_button,
                            view.cancel_confirm_button, view.clarification_send_button):
                 widget.setEnabled(listening)
 
     @Slot()
     def _listen_next_turn(self) -> None:
-        if self._is_shut_down or self.worker.is_busy() or not self.orchestrator.conversation_active:
+        if self._is_shut_down or self.worker.is_busy():
+            return
+        if not self.orchestrator.conversation_active:
+            request, self._followup_request = self._followup_request, None
+            if request is None:
+                return
+            if request.confirmation_token:
+                pending = self.orchestrator.confirmation_gate.get_active()
+                if pending is None or pending.token != request.confirmation_token:
+                    self._sync_conversation()
+                    return
+            self._followup_capture = threading.Event()
+            self.worker.submit_voice(speak=not self.orchestrator.silent_mode,
+                                     followup=self._followup_capture)
             return
         if self.orchestrator.expire_conversation():
             self._sync_conversation()
@@ -340,20 +370,38 @@ class MainWindow(QMainWindow):
 
     @Slot(str)
     def _submit_wake_command(self, text: str) -> None:
-        if not self._is_shut_down and not self.orchestrator.conversation_active:
-            self.submit_text_command(text)
+        if (not self._is_shut_down and not self.orchestrator.conversation_active
+                and self._followup_request is None and not self.worker.is_busy()):
+            self._followup_blocked = False
+            self.worker.submit_text(text, source="voice", speak=not self.orchestrator.silent_mode)
+
+    def _cancel_followup(self) -> None:
+        if self._followup_request is not None:
+            self._followup_request = None
+            self._next_turn.stop()
+            self.wake_listener.set_paused(self.worker.is_busy() or self.orchestrator.conversation_active)
+        if self._followup_capture is not None:
+            self._followup_capture.set()
+
+    def _manual_reply(self) -> bool:
+        self._cancel_followup()
+        return self.worker.is_busy() and (
+            self._followup_capture is not None or self.orchestrator.interrupt_listening()
+        )
 
     @Slot()
     def trigger_voice_command(self) -> None:
-        if self._is_shut_down or self.orchestrator.conversation_active:
+        if self._is_shut_down or self.orchestrator.conversation_active or self.worker.is_busy():
             return
+        self._cancel_followup()
+        self._followup_blocked = False
         self.nav_list.setCurrentRow(0)
         self.wake_listener.set_paused(True)
         self.worker.submit_voice(speak=not self.orchestrator.silent_mode)
 
     @Slot(str)
     def submit_text_command(self, text: str) -> None:
-        if self.worker.is_busy() and self.orchestrator.interrupt_listening():
+        if self._manual_reply():
             self._typed_turn = (self.submit_text_command, (text,))
             self._allow_manual_turn("waiting")
             return
@@ -361,7 +409,7 @@ class MainWindow(QMainWindow):
 
     @Slot(str, bool)
     def submit_confirmation(self, token: str, approved: bool) -> None:
-        if self.worker.is_busy() and self.orchestrator.interrupt_listening():
+        if self._manual_reply():
             self._typed_turn = (self.submit_confirmation, (token, approved))
             self._allow_manual_turn("waiting")
             return
@@ -417,6 +465,9 @@ class MainWindow(QMainWindow):
 
     @Slot(bool)
     def set_wake_word_enabled(self, enabled: bool) -> None:
+        if not enabled:
+            self._followup_blocked = True
+            self._cancel_followup()
         if not enabled and self.orchestrator.conversation_active:
             self.toggle_conversation()
         self.orchestrator.settings_repo.set("wake_word_enabled", bool(enabled))
@@ -462,6 +513,12 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def _on_pipeline_result(self, result: PipelineResult) -> None:
+        waiting = result.status in {"awaiting_confirmation", "awaiting_clarification"}
+        retry = result.retry_listening and self._followup_capture is None
+        if ((waiting or retry) and not self.orchestrator.conversation_active
+                and result.transcript is not None and not self._followup_blocked
+                and self._typed_turn is None and not self._is_shut_down):
+            self._followup_request = result
         if (result.status == "execution_error" and result.transcript is None
                 and self.orchestrator.conversation_active):
             self.toggle_conversation()
@@ -517,10 +574,21 @@ class MainWindow(QMainWindow):
         if app is not None:
             app.quit()
 
+    def _update_vision_shortcut(self, state):
+        self.cancel_vision_shortcut.setEnabled(state == AssistantState.VISION)
+
+    def _cancel_vision(self):
+        if self.vision.dialog is not None:
+            self.vision.dialog.reject()
+        self.orchestrator.cancel_vision()
+
     def shutdown(self) -> None:
         if self._is_shut_down:
             return
         self._is_shut_down = True
+        self._cancel_followup()
+        self.vision.shutdown()
+        self.orchestrator.cancel_vision()
         self._next_turn.stop()
         if self.orchestrator.conversation_active:
             self.orchestrator.stop_conversation()

@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QPushButton,
     QTextEdit,
     QVBoxLayout,
@@ -26,6 +27,7 @@ STATE_LABELS_PTBR: dict[str, tuple[str, str]] = {
     AssistantState.AWAITING_CLARIFICATION.value: ("Aguardando Esclarecimento", "#58a6ff"),
     AssistantState.EXECUTING.value: ("Executando...", "#f59e0b"),
     AssistantState.RESPONDING.value: ("Respondendo...", "#10b981"),
+    AssistantState.VISION.value: ("Analisando • Esc cancela", "#36cecf"),
 }
 
 
@@ -113,6 +115,19 @@ class StatusView(QWidget):
         self.interrupt_button.setEnabled(False)
         self.conversation_label = QLabel()
         conversation_row.addWidget(self.conversation_button)
+        self.vision_button = QPushButton("Visão")
+        self.vision_button.setToolTip("Escolha o que mostrar ao Panda. Esc cancela a seleção.")
+        menu = QMenu(self.vision_button)
+        for command in (
+            "Analise minha tela", "Analise a janela ativa", "Analise uma região",
+            "Analise um arquivo de imagem", "Compare duas imagens",
+            "Extraia o texto da seleção", "Traduza a seleção", "Copie o texto da seleção",
+        ):
+            menu.addAction(command).triggered.connect(
+                lambda checked=False, text=command: self.text_submitted.emit(text)
+            )
+        self.vision_button.setMenu(menu)
+        conversation_row.addWidget(self.vision_button)
         conversation_row.addWidget(self.interrupt_button)
         conversation_row.addWidget(self.conversation_label, 1)
         input_layout.addLayout(conversation_row)
@@ -262,6 +277,7 @@ class StatusView(QWidget):
     def set_busy(self, busy: bool) -> None:
         self._busy = bool(busy)
         self.listen_button.setEnabled(not busy)
+        self.vision_button.setEnabled(not busy)
         self.send_button.setEnabled(not busy)
         self.command_input.setEnabled(not busy)
         self.confirm_button.setEnabled(not busy)

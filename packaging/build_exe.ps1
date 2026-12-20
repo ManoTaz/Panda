@@ -32,6 +32,8 @@ python -m PyInstaller `
     --hidden-import win32com.client `
     --hidden-import win32api `
     --hidden-import win32gui `
+    --hidden-import win32ui `
+    --hidden-import win32clipboard `
     --hidden-import win32con `
     --hidden-import win32process `
     --hidden-import pywintypes `

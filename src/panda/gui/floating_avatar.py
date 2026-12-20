@@ -22,6 +22,7 @@ _STATE_TOOLTIPS: dict[AssistantState, str] = {
     AssistantState.AWAITING_CONFIRMATION: "Panda — Aguardando confirmação",
     AssistantState.AWAITING_CLARIFICATION: "Panda — Aguardando esclarecimento",
     AssistantState.RESPONDING: "Panda — Respondendo...",
+    AssistantState.VISION: "Panda — Analisando imagem...",
 }
 
 
@@ -132,7 +133,7 @@ class FloatingAvatarWidget(QWidget):
         self._action_interrupt.setEnabled(state == AssistantState.RESPONDING)
         self._update_tooltip()
         self.update()
-        if state in (AssistantState.INTERPRETING, AssistantState.EXECUTING):
+        if state in (AssistantState.INTERPRETING, AssistantState.EXECUTING, AssistantState.VISION):
             self.bubble.hide()
 
     def show_bubble(

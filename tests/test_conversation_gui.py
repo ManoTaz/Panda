@@ -12,7 +12,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtWidgets import QApplication
 
 from panda.__main__ import build_orchestrator
-from panda.ai.base import DirectReply
+from panda.ai.base import ClarificationRequired, DirectReply, ExecuteActions
+from panda.registry.schema import ToolCall
 from panda.audio.base import AudioResult
 from panda.core.orchestrator import AssistantState, PipelineResult
 from panda.gui.floating_avatar import FloatingAvatarWidget
@@ -45,6 +46,108 @@ def wait_for(predicate):
             return
         time.sleep(0.01)
     assert predicate()
+
+
+def test_unheard_voice_retries_once_then_stops(window):
+    orch = window.orchestrator
+    orch.audio_capture.capture_utterance.return_value = AudioResult()
+    orch.stt_engine = MockSTTEngine(["", ""])
+    results = []
+    window.worker.result_ready.connect(results.append)
+    window.trigger_voice_command()
+    wait_for(lambda: len(results) == 2 and not window.wake_listener._paused)
+    assert results[0].retry_listening and results[1].status == "silence"
+    assert not window._next_turn.isActive()
+    assert orch.audio_capture.capture_utterance.call_args.kwargs["max_seconds"] <= 8
+
+
+def test_wake_word_asks_then_listens_without_conversation(window):
+    orch = window.orchestrator
+    orch.audio_capture.capture_utterance.return_value = AudioResult()
+    orch.stt_engine = MockSTTEngine(["Treino"])
+    orch.interpreter = Mock()
+    orch.interpreter.interpret.side_effect = [
+        ClarificationRequired(question="Qual playlist?"), DirectReply(message="Entendi.")
+    ]
+    window.wake_listener.command_detected.emit("Toca minha playlist")
+    wait_for(lambda: window.status_view.response_display.toPlainText() == "Entendi.")
+    assert "Treino" in orch.interpreter.interpret.call_args.args[0].user_text
+    assert not window._next_turn.isActive() and not orch.conversation_active
+    orch.audio_capture.capture_utterance.assert_called_once()
+
+
+def test_voice_confirmation_listens_and_accepts_manual_cancel(window):
+    orch = window.orchestrator
+    orch.interpreter = Mock()
+    orch.interpreter.interpret.return_value = ExecuteActions(calls=[ToolCall(name="take_screenshot")])
+    entered = threading.Event()
+
+    def capture(**kwargs):
+        entered.set()
+        assert orch.audio_capture.cancel_event.wait(2)
+        return AudioResult()
+
+    orch.audio_capture.capture_utterance.side_effect = capture
+    window._submit_wake_command("Tira um print")
+    wait_for(lambda: entered.is_set() and window.status_view.cancel_confirm_button.isEnabled())
+    assert window.wake_listener._paused
+    window.status_view.cancel_confirm_button.click()
+    wait_for(lambda: not window.worker.is_busy() and orch.confirmation_gate.get_active() is None)
+    assert not window._next_turn.isActive()
+
+
+def test_typed_clarification_does_not_start_microphone(window):
+    orch = window.orchestrator
+    orch.interpreter = Mock()
+    orch.interpreter.interpret.return_value = ClarificationRequired(question="Qual aplicativo?")
+    window.submit_text_command("Abrir")
+    wait_for(lambda: not window.worker.is_busy() and not window.status_view.clarification_card.isHidden())
+    assert not window._next_turn.isActive()
+    orch.audio_capture.capture_utterance.assert_not_called()
+
+
+def test_confirmation_waits_for_speech_then_hears_no(window):
+    orch = window.orchestrator
+    orch.set_silent_mode(False)
+    orch.interpreter = Mock()
+    orch.interpreter.interpret.return_value = ExecuteActions(calls=[ToolCall(name="take_screenshot")])
+    orch.audio_capture.capture_utterance.return_value = AudioResult()
+    orch.stt_engine = MockSTTEngine(["não"])
+    speaking, finish = threading.Event(), threading.Event()
+
+    def speak(message):
+        speaking.set()
+        assert finish.wait(2)
+
+    orch.tts_engine = Mock()
+    orch.tts_engine.speak.side_effect = speak
+    results = []
+    window.worker.result_ready.connect(results.append)
+    window._submit_wake_command("Tire um print")
+    try:
+        wait_for(speaking.is_set)
+        assert not window._next_turn.isActive()
+        orch.audio_capture.capture_utterance.assert_not_called()
+    finally:
+        finish.set()
+    wait_for(lambda: len(results) == 2 and not window.worker.is_busy())
+    assert results[1].status == "cancelled"
+    assert not orch.confirmation_gate.get_active()
+    orch.audio_capture.capture_utterance.assert_called_once()
+
+
+def test_direct_repeat_prompt_does_not_loop(window):
+    orch = window.orchestrator
+    orch.interpreter = Mock()
+    orch.interpreter.interpret.return_value = DirectReply(message="Não entendi. Pode repetir?")
+    orch.audio_capture.capture_utterance.return_value = AudioResult()
+    orch.stt_engine = MockSTTEngine(["De novo"])
+    results = []
+    window.worker.result_ready.connect(results.append)
+    window._submit_wake_command("Toca música")
+    wait_for(lambda: len(results) == 2 and not window.wake_listener._paused)
+    assert not window._next_turn.isActive()
+    orch.audio_capture.capture_utterance.assert_called_once()
 
 
 def test_conversation_controls_and_timeout(window, monkeypatch):

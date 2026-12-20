@@ -22,6 +22,7 @@ from panda.ai.base import (
 )
 from panda.ai.ollama_client import OllamaInterpreter
 from panda.ai.tool_catalog_runtime import interpret_dynamic
+from panda.vision import VisionSession
 from panda.audio.base import AudioCaptureBackend, AudioCaptureError
 from panda.audio.capture import create_audio_capture
 from panda.audio.wake_word import normalize_phrase
@@ -60,6 +61,7 @@ class AssistantState(str, Enum):
     LISTENING = "listening"
     TRANSCRIBING = "transcribing"
     INTERPRETING = "interpreting"
+    VISION = "vision"
     AWAITING_CONFIRMATION = "awaiting_confirmation"
     AWAITING_CLARIFICATION = "awaiting_clarification"
     EXECUTING = "executing"
@@ -77,6 +79,7 @@ class PipelineResult(BaseModel):
     confirmation_prompt: str | None = None
     clarification_question: str | None = None
     clarification_options: list[str] = Field(default_factory=list)
+    retry_listening: bool = False
     error_message: str | None = None
     history_id: int | None = None
     actions_executed: list[str] = Field(default_factory=list)
@@ -194,6 +197,8 @@ class PandaOrchestrator:
 
         self._session: threading.Event | None = None
         self._capture_cancel = threading.Event()
+        self.vision_capture: Callable | None = None
+        self._vision = VisionSession()
         self._turn = threading.local()
         self._private_session = False
         self._last_activity = 0.0
@@ -217,6 +222,7 @@ class PandaOrchestrator:
         self._session = threading.Event()
 
     def stop_conversation(self) -> None:
+        self.cancel_vision()
         if self._session is None:
             return
         self._session.set()
@@ -225,6 +231,9 @@ class PandaOrchestrator:
         self.interrupt_speech()
         self.cancel_pending()
         self.context_window.clear()
+
+    def cancel_vision(self) -> None:
+        self._vision.clear()
 
     def expire_conversation(self) -> bool:
         if self.conversation_active and time.monotonic() - self._last_activity >= self.config.conversation_timeout_s:
@@ -308,6 +317,7 @@ class PandaOrchestrator:
             if (self.interpreter.base_url != new_config.ollama_base_url.rstrip("/")
                     or self.interpreter.model != new_config.ollama_model):
                 self.context_window.clear()
+                self.cancel_vision()
             self.interpreter.base_url = new_config.ollama_base_url.rstrip("/")
             self.interpreter.model = new_config.ollama_model
             self.interpreter.timeout_s = new_config.ollama_timeout_s
@@ -396,7 +406,7 @@ class PandaOrchestrator:
         )
 
     @_session_turn
-    def process_voice_once(self, speak: bool = True) -> PipelineResult:
+    def process_voice_once(self, speak: bool = True, *, followup: threading.Event | None = None) -> PipelineResult:
         """Capture one spoken utterance, transcribe it, and run the text pipeline."""
         started_at = time.monotonic()
 
@@ -426,19 +436,26 @@ class PandaOrchestrator:
 
         if self.expire_conversation() or self._cancelled():
             return self._stopped()
-        self._capture_cancel.clear()
+        if followup is None:
+            self._capture_cancel.clear()
+        elif followup.is_set():
+            return PipelineResult(state=self.state, status="silence", message="")
         self._set_state(AssistantState.LISTENING)
         if not self._custom_stt and isinstance(self.stt_engine, FasterWhisperSTT):
             self.stt_engine.warm_up_local()
         try:
             limit = self.config.audio_max_seconds
+            if followup is not None:
+                limit = min(limit, 8.0)
             if self.conversation_active:
                 left = self.config.conversation_timeout_s - (time.monotonic() - self._last_activity)
                 limit = max(0.1, min(limit, left))
             if self._cancelled():
                 return self._stopped()
             if hasattr(self.audio_capture, "cancel_event"):
-                self.audio_capture.cancel_event = self._capture_cancel if self._turn.session else None
+                self.audio_capture.cancel_event = followup if followup is not None else (
+                    self._capture_cancel if self._turn.session else None
+                )
             audio = self.audio_capture.capture_utterance(
                 max_seconds=limit,
                 silence_timeout_s=self.config.audio_silence_timeout_s,
@@ -468,7 +485,7 @@ class PandaOrchestrator:
 
         if self._cancelled():
             return self._stopped()
-        if self._capture_cancel.is_set():
+        if (followup if followup is not None else self._capture_cancel).is_set():
             self._set_state(AssistantState.IDLE)
             return PipelineResult(state=self.state, status="silence", message="")
         self._set_state(AssistantState.TRANSCRIBING)
@@ -522,7 +539,10 @@ class PandaOrchestrator:
         if self._cancelled():
             return self._stopped()
         transcript = transcription.text.strip()
-        if not transcript and self.conversation_active:
+        if followup is not None and followup.is_set():
+            self._set_state(AssistantState.IDLE)
+            return PipelineResult(state=self.state, status="silence", message="")
+        if not transcript and (self.conversation_active or followup is not None):
             if self.expire_conversation():
                 return self._stopped()
             state = (AssistantState.AWAITING_CONFIRMATION if self.confirmation_gate.get_active()
@@ -550,6 +570,7 @@ class PandaOrchestrator:
                 status="reply",
                 transcript="",
                 message=msg,
+                retry_listening=True,
                 history_id=history_id,
             )
 
@@ -667,6 +688,28 @@ class PandaOrchestrator:
                     error_message="Confirmação substituída por novo comando do usuário.",
                 )
 
+        # Visual data never enters the tool-enabled prompt or the history database.
+        if self._pending_clarification is None:
+            request = self._vision.route(mode, self.conversation_active)
+            if request is not None:
+                self._set_state(AssistantState.VISION)
+                try:
+                    answer = self._vision.run(
+                        request, cleaned, self.interpreter, self.vision_capture,
+                        self.conversation_active, self._cancelled,
+                    )
+                    if self._cancelled():
+                        return self._stopped()
+                    if answer is None:
+                        return PipelineResult(state=AssistantState.IDLE, status="cancelled",
+                                              message="Análise cancelada.", transcript=transcript)
+                    self._set_state(AssistantState.RESPONDING)
+                    self._speak_safely(answer.speech, speak=speak)
+                    return PipelineResult(state=AssistantState.IDLE, status="reply",
+                                          message=answer.message, transcript=transcript)
+                finally:
+                    self._set_state(AssistantState.IDLE)
+
         # 3. Handle pending clarification
         clarification_notes: list[str] = []
         raw_input_for_history = cleaned
@@ -762,6 +805,10 @@ class PandaOrchestrator:
                 status="reply",
                 transcript=transcript,
                 message=interpretation.message,
+                retry_listening=normalize_phrase(interpretation.message).endswith(
+                    ("pode repetir", "poderia repetir", "pode repetir por favor",
+                     "pode repetir o comando", "pode falar de novo")
+                ),
                 history_id=history_id,
             )
 

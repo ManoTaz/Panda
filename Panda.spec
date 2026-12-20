@@ -7,6 +7,7 @@ datas = copy_metadata('kokoro-onnx')
 binaries = []
 hiddenimports = ['win32com.client', 'win32api', 'win32gui', 'win32con', 'win32process', 'pywintypes']
 hiddenimports += collect_submodules('panda')
+hiddenimports += ['win32ui', 'win32clipboard']
 hiddenimports += collect_submodules('ctranslate2')
 binaries += collect_dynamic_libs('ctranslate2')
 binaries += collect_dynamic_libs('nvidia.cublas')
