@@ -233,12 +233,16 @@ def test_e2e_music_preference_context_resolution_and_clarification(
     assert orchestrator.context_window.get_entities()["last_app"] == "spotify"
     assert orchestrator.context_window.get_entities()["last_music_query"] == "Everlong"
     assert "default_music_service): spotify" in captured_requests[0]["messages"][0]["content"]
+    music_tools = {t["function"]["name"] for t in captured_requests[0]["tools"]}
+    assert "play_music" in music_tools and "set_app_volume" not in music_tools
 
     # 2. Contextual pronoun resolution ("Aumenta o volume dele")
     r2 = orchestrator.process_text("Aumenta o volume dele")
     assert r2.status == "success"
     assert r2.actions_executed == ["set_app_volume"]
     assert mock_audio.app_volumes["spotify"] == 85
+    volume_tools = {t["function"]["name"] for t in captured_requests[1]["tools"]}
+    assert "set_app_volume" in volume_tools and "play_music" not in volume_tools
     assert '"last_app": "spotify"' in captured_requests[1]["messages"][0]["content"]
 
     # 3. Ambiguous command -> ClarificationRequired -> user answer -> execution

@@ -1,0 +1,93 @@
+"""Conservative, local routing of already permitted Ollama tools."""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+
+
+def _domain(pattern: str, names: str) -> tuple[re.Pattern[str], frozenset[str]]:
+    return re.compile(rf"\b(?:{pattern})\b"), frozenset(names.split())
+
+
+_DOMAINS = (
+    _domain(
+        r"toc(?:a|ar)|toque|reproduz\w*|playlist\w*|musicas?|faixas?|spotify|"
+        r"play|paus\w*|pula\w*|proxima|anterior|midia|cancao",
+        "play_music media_control",
+    ),
+    _domain(
+        r"volume|som|audio|mut\w*|desmut\w*|silenci\w*|mudo|mais alto|mais baixo",
+        "set_volume change_volume mute_volume set_app_volume mute_app",
+    ),
+    _domain(
+        r"abr\w*|fech\w*|inici\w*|execut\w*|encerr\w*|apps?|aplicativos?|"
+        r"programas?|instalados?|cadastr\w*|registr\w*",
+        "open_app close_app register_app list_installed_apps",
+    ),
+    _domain(
+        r"abr\w*|sites?|paginas?|favorit\w*|internet|web|google|youtube|"
+        r"pesquis\w*|busc\w*|procur\w*|https?|www|\w+\.(?:com|org|net|br)",
+        "open_website search_web add_favorite_site",
+    ),
+    _domain(
+        r"janelas?|minimiz\w*|maximiz\w*|restaur\w*|foc\w*|monitores?|monitor|"
+        r"telas?|primeiro plano|abert[oa]s?",
+        "minimize_window maximize_window restore_window focus_window "
+        "list_open_windows move_window_to_monitor",
+    ),
+    _domain(
+        r"arquivos?|pastas?|diretorios?|downloads?|documentos?|caminho|"
+        r"recentes?|subpastas?|[a-z]:[\\/]|abr\w*",
+        "list_folder find_recent_files open_path",
+    ),
+    _domain(
+        r"executaveis|executavel|exe|localiz\w*|encontr\w*|onde|caminho|instalad\w*",
+        "find_executable",
+    ),
+    _domain(
+        r"cpu|gpu|v?ram|memoria|discos?|hd|ssd|espaco|processos?|uptime|ip|bateria|"
+        r"diagnostico|sistema|hardware|processador|placa de video|pc|computador|maquina",
+        "inspect_system get_system_info",
+    ),
+    _domain(
+        r"bloque\w*|suspend\w*|hibern\w*|deslig\w*|reinici\w*|repouso|dormir",
+        "lock_computer sleep_computer shutdown_computer restart_computer",
+    ),
+    _domain(r"rotinas?", "run_routine list_routines"),
+    _domain(r"prints?|screenshot\w*|captur\w*|foto da tela", "take_screenshot"),
+    _domain(r"horas?|horario|data|que dia|dia da semana", "get_datetime"),
+    _domain(r"quem (?:e voce|voce e)|seu nome|assistente|sua versao", "get_assistant_info"),
+)
+_KNOWN = frozenset().union(*(names for _, names in _DOMAINS))
+_CHAT = re.compile(r"(?:oi|ola|bom dia|boa tarde|boa noite|tudo bem|como voce esta|obrigad[oa])")
+_SEPARATOR = re.compile(r"\s+(?:e|depois|em seguida|também|tambem)\s+|[;\n]+|,\s+")
+
+
+def _normalize(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", text)
+    return "".join(c for c in decomposed if not unicodedata.combining(c))
+
+
+def select_tools(text: str, tools: list[dict]) -> list[dict]:
+    """Union domains across requests, falling back if any clause is uncertain.
+
+    The caller applies access restrictions first. Unknown extension tools stay
+    visible until a routing rule is added for them.
+    """
+    text = re.sub(r"^panda\b[ ,!]+", "", text.casefold().strip(" .,!?\t\r\n"))
+    if _CHAT.fullmatch(_normalize(text)):
+        return []
+    available = {tool["function"]["name"] for tool in tools}
+    selected = available - _KNOWN
+    # Split before accent removal so the verb "é" isn't a conjunction.
+    for raw in _SEPARATOR.split(text):
+        clause = _normalize(raw)
+        matches = set()
+        for pattern, names in _DOMAINS:
+            if pattern.search(clause):
+                matches.update(names)
+        if not matches.intersection(available):
+            return tools
+        selected.update(matches)
+    return [tool for tool in tools if tool["function"]["name"] in selected]

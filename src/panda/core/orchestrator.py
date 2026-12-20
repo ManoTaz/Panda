@@ -21,6 +21,7 @@ from panda.ai.base import (
     InterpretationError,
 )
 from panda.ai.ollama_client import OllamaInterpreter
+from panda.ai.tool_catalog_runtime import interpret_dynamic
 from panda.audio.base import AudioCaptureBackend, AudioCaptureError
 from panda.audio.capture import create_audio_capture
 from panda.audio.wake_word import normalize_phrase
@@ -703,7 +704,7 @@ class PandaOrchestrator:
             tools = [t for t in tools if t["function"]["name"] != "get_system_info"]
 
         try:
-            interpretation = self.interpreter.interpret(ctx, tools)
+            interpretation = interpret_dynamic(self.interpreter, ctx, tools, self._cancelled)
         except Exception as exc:
             interpretation = InterpretationError(
                 code="interpreter_exception",

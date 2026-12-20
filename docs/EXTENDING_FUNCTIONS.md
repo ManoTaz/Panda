@@ -106,6 +106,40 @@ O módulo `src/panda/actions/registration.py` descobre `domain_registry` automat
 
 ---
 
+## Catálogo dinâmico
+
+O orquestrador aplica primeiro as restrições do modelo e do modo de conversa.
+Em seguida, `src/panda/ai/tool_catalog.py` seleciona os domínios por expressões
+em português e combina as funções para pedidos compostos. Se alguma parte
+não for reconhecida ou houver esclarecimento pendente, o modelo recebe o
+catálogo permitido completo. Saudações simples dispensam ferramentas, exceto
+quando podem acionar rotinas cadastradas.
+
+Adicione o nome da nova função ao domínio correspondente em `_DOMAINS` e
+inclua frases de teste em `tests/test_tool_catalog.py`. Funções sem domínio
+continuam disponíveis nos pedidos de ação. Quando necessário, ajuste também
+as instruções do prompt reduzido em `src/panda/ai/prompts.py`.
+
+Quando o modelo pede `FULL_CATALOG` ou sugere uma função fora da seleção
+reduzida, o Panda pode repetir a interpretação uma vez com todas as funções
+permitidas. A primeira resposta é descartada antes de executar qualquer ação.
+Validação e confirmação continuam a cargo do orquestrador.
+
+### Comparar os catálogos
+
+Com o ambiente do projeto ativo, rode o primeiro comando para medir a cobertura
+e o tamanho dos esquemas. O segundo também consulta um modelo local instalado
+no Ollama, com pedidos fictícios e sem executar ações.
+
+```powershell
+python packaging/benchmark_catalog.py
+python packaging/benchmark_catalog.py --model gemma4:12b --rounds 2
+```
+
+O teste alterna a ordem das variantes e mede o tempo de interpretação após
+aquecer o modelo. Confere a ordem das funções, os esquemas e argumentos
+selecionados. Não mede captura de áudio, transcrição, execução ou síntese de voz.
+
 ## Checklist de Testes para uma Nova Função
 
 Antes de considerar a nova ação concluída:
