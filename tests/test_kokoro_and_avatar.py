@@ -39,6 +39,34 @@ class _FakeKokoro:
         return samples, 24000
 
 
+def test_pipoca_default_blends_and_processes_audio(tmp_path: Path) -> None:
+    assert PandaConfig.model_fields["kokoro_voice"].default == "Pipoca Original"
+
+    class Mixer(_FakeKokoro):
+        def get_voice_style(self, name: str) -> np.ndarray:
+            return np.array({"pf_dora": [1, 0], "af_bella": [0, 1]}[name])
+
+    fake = Mixer()
+    frames = []
+
+    def player(path: Path) -> None:
+        with wave.open(str(path)) as audio:
+            frames.append(audio.getnframes())
+
+    engine = KokoroTTSEngine(
+        model_path=Path(__file__), voices_path=Path(__file__), data_dir=tmp_path,
+        kokoro_factory=lambda *_: fake, player=player,
+    )
+    engine.speak("Opa! Me chamou?")
+    assert [call[0] for call in fake.calls] == ["Opa!", "Me chamou?"]
+    for _, style, speed, lang in fake.calls:
+        np.testing.assert_allclose(style, [0.71, 0.29])
+        assert speed == pytest.approx(0.89)
+        assert lang == "pt-br"
+    assert 3720 < frames[0] < 3720 + 4800
+    assert not list(tmp_path.glob("*.wav"))
+
+
 def test_kokoro_resolve_and_speak(tmp_path: Path) -> None:
     models_dir = default_kokoro_models_dir(tmp_path)
     models_dir.mkdir(parents=True, exist_ok=True)

@@ -527,7 +527,7 @@ class VoiceAISettingsView(QWidget):
         piper_model = self.piper_model_input.text().strip() or None
         kokoro_model = self.kokoro_model_input.text().strip() or None
         kokoro_voices = self.kokoro_voices_input.text().strip() or None
-        kokoro_voice = self.kokoro_voice_combo.currentText().strip() or "pf_dora"
+        kokoro_voice = self.kokoro_voice_combo.currentText().strip() or KOKORO_PTBR_VOICES[0]
         tts_backend = self.tts_backend_combo.currentText().strip()
         audio_device = self.audio_device_combo.currentData()
 

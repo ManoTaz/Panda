@@ -83,7 +83,7 @@ class PandaConfig(BaseModel):
     piper_voice_model: Path | None = None
     kokoro_model_path: Path | None = None
     kokoro_voices_path: Path | None = None
-    kokoro_voice: str = "pf_dora"
+    kokoro_voice: str = "Pipoca Original"
     kokoro_speed: float = Field(default=1.0, ge=0.5, le=2.0)
     tts_backend: Literal["auto", "kokoro", "piper", "sapi", "none"] = "auto"
 

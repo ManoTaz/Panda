@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 
 import importlib.util
@@ -14,7 +15,45 @@ from typing import Any
 from panda.tts.base import TTSResult, TTSUnavailableError, TextToSpeechEngine
 from panda.tts.piper_tts import _measure_wav_duration_ms, _play_wav_file
 
-KOKORO_PTBR_VOICES: tuple[str, ...] = ("pf_dora", "pm_alex", "pm_santa")
+PIPOCA = "Pipoca Original"
+KOKORO_PTBR_VOICES: tuple[str, ...] = (PIPOCA, "pf_dora", "pm_alex", "pm_santa")
+
+
+def _pipoca(kokoro: Any, text: str, speed: float, lang: str, stop: threading.Event):
+    import numpy as np
+
+    style = (0.71 * kokoro.get_voice_style("pf_dora")
+             + 0.29 * kokoro.get_voice_style("af_bella")).astype("float32")
+    chunks = []
+    for phrase in re.split(r"(?<=[!?])\s+", text):
+        if stop.is_set():
+            return None
+        audio, rate = kokoro.create(phrase, voice=style, speed=0.89 * speed, lang=lang)
+        active = np.flatnonzero(abs(audio) > 0.008)
+        if not active.size:
+            continue
+        audio = audio[max(0, active[0] - 720):active[-1] + 1000]
+        if phrase.endswith("?"):
+            curve, pause = [-1, 0, 4], 180
+        elif len(phrase) <= 8:
+            curve, pause = [1, 4, -1], 155
+        elif len(phrase) <= 25:
+            curve, pause = [1, -1, 2, 0, -2], 115
+        else:
+            curve, pause = [0, 2, -1, 0, 3, -2], 160
+        # Resample with a changing pitch in semitones, as in the original demo.
+        pitch = 5.5 + np.interp(np.arange(len(audio)), np.linspace(0, len(audio), len(curve)), curve)
+        timeline = np.cumsum(2 ** (-pitch / 12))
+        voiced = np.interp(np.arange(int(timeline[-1])), timeline, audio)
+        if not voiced.size:
+            continue
+        voiced *= min(3, 0.115 / (np.mean(voiced ** 2) ** 0.5 + 1e-7))
+        voiced[:120] *= np.linspace(0, 1, min(120, voiced.size))
+        voiced[-240:] *= np.linspace(1, 0, min(240, voiced.size))
+        chunks.extend([voiced, np.zeros(int(rate * pause / 1000))])
+    if not chunks:
+        raise TTSUnavailableError("Kokoro retornou áudio silencioso.")
+    return np.tanh(np.concatenate(chunks[:-1]) * 1.35) * (31000 / 32767), rate
 
 KOKORO_MODEL_FILENAMES: dict[str, str] = {
     "int8": "kokoro-v1.0.int8.onnx",
@@ -126,7 +165,7 @@ class KokoroTTSEngine(TextToSpeechEngine):
         voices_path: Path | str | None = None,
         *,
         data_dir: Path | None = None,
-        voice: str = "pf_dora",
+        voice: str = PIPOCA,
         lang: str = "pt-br",
         speed: float = 1.0,
         player: Callable[[Path], None] | None = None,
@@ -141,7 +180,7 @@ class KokoroTTSEngine(TextToSpeechEngine):
         self.model_path = resolved_model
         self.data_dir = data_dir
         self.voices_path = resolved_voices
-        self.voice = (voice or "pf_dora").strip()
+        self.voice = (voice or "").strip() or PIPOCA
         self.lang = (lang or "pt-br").strip()
         self.speed = float(speed)
         self._player = player or _play_wav_file
@@ -200,12 +239,15 @@ class KokoroTTSEngine(TextToSpeechEngine):
 
         try:
             try:
-                samples, sample_rate = kokoro.create(
-                    clean_text,
-                    voice=self.voice,
-                    speed=self.speed,
-                    lang=self.lang,
-                )
+                if self.voice == PIPOCA:
+                    result = _pipoca(kokoro, clean_text, self.speed, self.lang, self._interrupt)
+                    if result is None:
+                        return TTSResult(spoken=False, backend="kokoro", text=text, duration_ms=0)
+                    samples, sample_rate = result
+                else:
+                    samples, sample_rate = kokoro.create(
+                        clean_text, voice=self.voice, speed=self.speed, lang=self.lang
+                    )
             except Exception as exc:
                 raise TTSUnavailableError(f"Falha ao sintetizar voz com Kokoro: {exc}") from exc
 
