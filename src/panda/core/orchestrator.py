@@ -320,6 +320,7 @@ class PandaOrchestrator:
         self._writing_cancel = threading.Event()
         self._last_insertion = None
         self.on_writing_preview: Callable[[str], None] | None = None
+        self.uia_observer: Callable[[], Any] | None = None
         self.vision_capture: Callable | None = None
         self._vision = VisionSession()
         self._recent_reply = None
@@ -1560,10 +1561,24 @@ class PandaOrchestrator:
                 return result
             self._last_insertion = verification.receipt(args["draft"])
             confirmed = verified is True
-            result = self._research_reply(
-                "Conferi o texto no editor." if confirmed else "Enviei o texto. Confira no editor.",
-                speak, sources=args["sources"])
-            result.verification = "verified" if confirmed else "sent"
+            message = "Conferi o texto no editor." if confirmed else "Enviei o texto. Confira no editor."
+            outcome_label = "verified" if confirmed else "sent"
+            if not confirmed and callable(self.uia_observer):
+                target = args.get("target")
+                expected_hwnd = int(target[0]) if target else None
+                check_outcome = verification.verify_text_insertion(
+                    args["draft"],
+                    self.uia_observer,
+                    expected_hwnd=expected_hwnd,
+                )
+                if check_outcome.status in {
+                    verification.VerificationStatus.VERIFIED,
+                    verification.VerificationStatus.INCONCLUSIVE,
+                }:
+                    outcome_label = check_outcome.status.value
+                    message = check_outcome.message
+            result = self._research_reply(message, speak, sources=args["sources"])
+            result.verification = outcome_label
             return result
         if pending.action_name == "salvar_receita":
             if not approved:
