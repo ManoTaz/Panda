@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from panda.actions.apps import register_apps_actions
 from panda.actions.audio_media import register_audio_media_actions
+from panda.actions.documents import register_documents_actions
 from panda.actions.internet import register_internet_actions
 from panda.actions.routines import register_routines_actions
 from panda.actions.system import register_system_actions
@@ -49,6 +50,7 @@ def register_domain_actions(registry: FunctionRegistry, deps: ActionDependencies
     register_windows_actions(registry, deps)
     register_system_actions(registry, deps)
     register_audio_media_actions(registry, deps)
+    register_documents_actions(registry, deps)
     register_routines_actions(registry, deps)
 
 

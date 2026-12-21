@@ -55,6 +55,11 @@ def build_system_prompt(ctx: InterpretationContext) -> str:
         'Se a entrada parecer claramente ruído de transcrição, fala acidental/desconexa ou conversa paralela '
         'que não é um pedido para a Panda, NÃO tente forçar ou adivinhar uma ação/ferramenta: responda '
         'imediatamente com {"kind":"reply","message":"","end_session":true,"expects_reply":false}. '
+        'Para perguntas factuais (bandas, músicas, artistas, significado de letras, eventos recentes, '
+        'versões, erros técnicos) sobre as quais você NÃO tenha certeza absoluta, não chute nem invente — '
+        'chame lookup_web(query) para verificar no SearXNG e responda com base nos resultados. '
+        'Para conversa casual, piadas, horário ou comandos do PC, responda normalmente sem chamar lookup_web. '
+        'Use search_web apenas quando o usuário pedir para abrir no navegador. '
         'Para citações ou retórica use expects_reply false. '
         'Uma resposta curta continua o assunto, sem autorizar ações anteriores.'
     )

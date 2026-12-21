@@ -47,6 +47,17 @@ class MoveWindowToMonitorArgs(BaseModel):
     )
 
 
+class SetPrimaryMonitorArgs(BaseModel):
+    """Argumentos para `set_primary_monitor`."""
+
+    model_config = ConfigDict(extra="forbid")
+    monitor_index: int = Field(
+        ...,
+        ge=1,
+        description="Número do monitor (1, 2, ...).",
+    )
+
+
 def _list_non_panda_windows(wm: Any, own_pid: int) -> list[WindowInfo]:
     try:
         windows = wm.list_windows(exclude_pid=own_pid)
@@ -425,6 +436,29 @@ def register_windows_actions(
         category="windows",
     )
 
+    def set_primary_monitor(args: SetPrimaryMonitorArgs) -> ActionResult:
+        try:
+            wm = deps.window_manager or Win32WindowManager()
+            ok, msg = wm.set_primary_monitor(args.monitor_index)
+        except Exception as exc:
+            return ActionResult(
+                success=False,
+                message=f"Não foi possível trocar o monitor principal: {exc}",
+                error_code="set_primary_monitor_failed",
+            )
+        if not ok:
+            return ActionResult(
+                success=False,
+                message=msg,
+                error_code="set_primary_monitor_failed",
+            )
+        return ActionResult(
+            success=True,
+            message=msg,
+            data={"monitor_index": args.monitor_index},
+            context_updates={"last_monitor_index": args.monitor_index},
+        )
+
     registry.register(
         name="move_window_to_monitor",
         description="Move uma janela para outro monitor (índice 1-based), preservando o estado maximizado quando aplicável.",
@@ -432,5 +466,15 @@ def register_windows_actions(
         handler=move_window_to_monitor,
         safety_level=SafetyLevel.SAFE,
         requires_confirmation=False,
+        category="windows",
+    )
+
+    registry.register(
+        name="set_primary_monitor",
+        description="Define qual monitor (índice 1-based) será o monitor principal do Windows.",
+        args_model=SetPrimaryMonitorArgs,
+        handler=set_primary_monitor,
+        safety_level=SafetyLevel.MODERATE,
+        requires_confirmation=True,
         category="windows",
     )

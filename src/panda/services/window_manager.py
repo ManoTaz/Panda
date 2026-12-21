@@ -6,6 +6,7 @@ import ctypes
 import ctypes.wintypes as wintypes
 import logging
 import os
+import sys
 from dataclasses import dataclass
 from typing import Any
 
@@ -27,6 +28,12 @@ WS_EX_APPWINDOW = 0x00040000
 
 DWMWA_CLOAKED = 14
 MONITORINFOF_PRIMARY = 0x00000001
+ENUM_CURRENT_SETTINGS = -1
+CDS_UPDATEREGISTRY = 0x00000001
+CDS_SET_PRIMARY = 0x00000010
+CDS_NORESET = 0x10000000
+DISP_CHANGE_SUCCESSFUL = 0
+DM_POSITION = 0x00000020
 
 SWP_NOSIZE = 0x0001
 SWP_NOMOVE = 0x0002
@@ -194,6 +201,62 @@ def _configure_win32_prototypes(
             fn.restype = ctypes.c_long
 
 
+if sys.platform == "win32":
+    class _POINTL(ctypes.Structure):
+        _fields_ = [
+            ("x", wintypes.LONG),
+            ("y", wintypes.LONG),
+        ]
+
+    class _DEVMODEW(ctypes.Structure):
+        _fields_ = [
+            ("dmDeviceName", wintypes.WCHAR * 32),
+            ("dmSpecVersion", wintypes.WORD),
+            ("dmDriverVersion", wintypes.WORD),
+            ("dmSize", wintypes.WORD),
+            ("dmDriverExtra", wintypes.WORD),
+            ("dmFields", wintypes.DWORD),
+            ("dmPosition", _POINTL),
+            ("dmDisplayOrientation", wintypes.DWORD),
+            ("dmDisplayFixedOutput", wintypes.DWORD),
+            ("dmColor", wintypes.SHORT),
+            ("dmDuplex", wintypes.SHORT),
+            ("dmYResolution", wintypes.SHORT),
+            ("dmTTOption", wintypes.SHORT),
+            ("dmCollate", wintypes.SHORT),
+            ("dmFormName", wintypes.WCHAR * 32),
+            ("dmLogPixels", wintypes.WORD),
+            ("dmBitsPerPel", wintypes.DWORD),
+            ("dmPelsWidth", wintypes.DWORD),
+            ("dmPelsHeight", wintypes.DWORD),
+            ("dmDisplayFlags", wintypes.DWORD),
+            ("dmDisplayFrequency", wintypes.DWORD),
+            ("dmICMMethod", wintypes.DWORD),
+            ("dmICMIntent", wintypes.DWORD),
+            ("dmMediaType", wintypes.DWORD),
+            ("dmDitherType", wintypes.DWORD),
+            ("dmReserved1", wintypes.DWORD),
+            ("dmReserved2", wintypes.DWORD),
+            ("dmPanningWidth", wintypes.DWORD),
+            ("dmPanningHeight", wintypes.DWORD),
+        ]
+
+
+def compute_primary_monitor_positions(
+    monitors: list[MonitorInfo],
+    target_index: int,
+) -> list[tuple[MonitorInfo, int, int, bool]]:
+    """Recalcula coordenadas `(x, y)` para que `target_index` fique em `(0, 0)`."""
+    target = next((m for m in monitors if m.index == target_index), None)
+    if target is None:
+        raise ValueError(f"Monitor {target_index} não encontrado.")
+    offset_x, offset_y = int(target.left), int(target.top)
+    return [
+        (m, int(m.left) - offset_x, int(m.top) - offset_y, m.index == target_index)
+        for m in monitors
+    ]
+
+
 class Win32WindowManager:
     """Gerenciador de janelas e monitores via APIs nativas Win32 (`user32` / `dwmapi`)."""
 
@@ -353,6 +416,69 @@ class Win32WindowManager:
             mon.index = idx
         return raw_monitors
 
+    def set_primary_monitor(
+        self,
+        monitor_index: int,
+        *,
+        change_display_settings: Any = None,
+        enum_display_settings: Any = None,
+    ) -> tuple[bool, str]:
+        """Define o monitor `monitor_index` (1..N) como principal via Win32 sem UAC."""
+        if monitor_index < 1:
+            return False, f"Índice de monitor inválido: {monitor_index}."
+
+        monitors = self.list_monitors()
+        if not monitors:
+            return False, "Não foi possível listar os monitores ativos."
+
+        target = next((m for m in monitors if m.index == monitor_index), None)
+        if target is None:
+            return False, f"Monitor {monitor_index} não encontrado (monitores ativos: 1 a {len(monitors)})."
+
+        if target.is_primary:
+            return True, "Esse monitor já é o principal."
+
+        if sys.platform != "win32" and (change_display_settings is None or enum_display_settings is None):
+            return False, "Troca de monitor principal disponível apenas no Windows."
+
+        if self._user32 is None and (change_display_settings is None or enum_display_settings is None):
+            return False, "API Win32 (user32.dll) indisponível neste ambiente."
+
+        enum_fn = enum_display_settings or self._user32.EnumDisplaySettingsW
+        change_fn = change_display_settings or self._user32.ChangeDisplaySettingsExW
+
+        try:
+            plan = compute_primary_monitor_positions(monitors, monitor_index)
+            for mon, new_x, new_y, is_new_primary in plan:
+                if not mon.device_name:
+                    return False, f"Monitor {mon.index} não possui nome de dispositivo válido."
+                dm = _DEVMODEW()
+                dm.dmSize = ctypes.sizeof(_DEVMODEW)
+                if not enum_fn(mon.device_name, ENUM_CURRENT_SETTINGS, ctypes.byref(dm)):
+                    return False, f"Não foi possível ler as configurações do monitor {mon.index}."
+                dm.dmPosition.x = int(new_x)
+                dm.dmPosition.y = int(new_y)
+                dm.dmFields |= DM_POSITION
+                flags = CDS_UPDATEREGISTRY | CDS_NORESET
+                if is_new_primary:
+                    flags |= CDS_SET_PRIMARY
+                rc = int(change_fn(mon.device_name, ctypes.byref(dm), None, flags, None))
+                if rc != DISP_CHANGE_SUCCESSFUL:
+                    return False, (
+                        f"Falha ao preparar monitor {mon.index} como "
+                        f"{'principal' if is_new_primary else 'secundário'} (código {rc})."
+                    )
+
+            final_rc = int(change_fn(None, None, None, 0, None))
+            if final_rc != DISP_CHANGE_SUCCESSFUL:
+                return False, f"Falha ao aplicar a troca de monitor principal (código {final_rc})."
+        except OSError as exc:
+            return False, f"Erro do Windows ao trocar monitor principal: {exc}"
+        except Exception as exc:
+            return False, f"Não foi possível trocar o monitor principal: {exc}"
+
+        return True, f"Monitor {monitor_index} definido como principal."
+
     def minimize_window(self, hwnd: int) -> bool:
         if self._user32 is None:
             return False
@@ -470,3 +596,8 @@ class Win32WindowManager:
             user32.ShowWindow(hwnd, SW_MAXIMIZE)
 
         return target
+
+
+def set_primary_monitor(monitor_index: int) -> tuple[bool, str]:
+    """Atalho de módulo para trocar o monitor principal via `Win32WindowManager`."""
+    return Win32WindowManager().set_primary_monitor(monitor_index)

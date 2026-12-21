@@ -27,14 +27,21 @@ _DOMAINS = (
     ),
     _domain(
         r"abr\w*|sites?|paginas?|favorit\w*|internet|web|google|youtube|"
+        r"navegador|browser|"
         r"pesquis\w*|busc\w*|procur\w*|https?|www|\w+\.(?:com|org|net|br)",
-        "open_website search_web add_favorite_site research_and_write_task",
+        "open_website search_web add_favorite_site research_and_write_task lookup_web",
+    ),
+    _domain(
+        r"quem|qual|quais|quando|onde|banda|cantor|artista|musica|album|"
+        r"filme|serie|jogo|preco|noticia|hoje|atual|significado|letra|"
+        r"autor|criador|versao|erro|\?",
+        "lookup_web",
     ),
     _domain(
         r"janelas?|minimiz\w*|maximiz\w*|restaur\w*|foc\w*|monitores?|monitor|"
         r"telas?|primeiro plano|abert[oa]s?",
         "minimize_window maximize_window restore_window focus_window "
-        "list_open_windows move_window_to_monitor",
+        "list_open_windows move_window_to_monitor set_primary_monitor",
     ),
     _domain(
         r"arquivos?|pastas?|diretorios?|downloads?|documentos?|caminho|"
@@ -53,6 +60,18 @@ _DOMAINS = (
     _domain(
         r"bloque\w*|suspend\w*|hibern\w*|deslig\w*|reinici\w*|repouso|dormir",
         "lock_computer sleep_computer shutdown_computer restart_computer",
+    ),
+    _domain(
+        r"janela|mostrar na tela|exibir texto|pra copiar|para copiar|cartao",
+        "show_text_window",
+    ),
+    _domain(
+        r"receita|anotei|salvei|meus arquivos|base de conhecimento|documento|nota",
+        "search_knowledge_base",
+    ),
+    _domain(
+        r"pdf|word|docx|markdown|documento|arquivo|pagina|comparar|versao|trecho",
+        "read_document search_in_document compare_documents",
     ),
     _domain(r"rotinas?", "run_routine list_routines"),
     _domain(r"prints?|screenshot\w*|captur\w*|foto da tela", "take_screenshot"),

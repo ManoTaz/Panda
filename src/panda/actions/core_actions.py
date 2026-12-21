@@ -71,6 +71,26 @@ class OpenAndWriteTaskArgs(BaseModel):
     text: str = Field(..., min_length=1, description="Texto a ser digitado/escrito após prévia e confirmação.")
 
 
+class LookupWebArgs(BaseModel):
+    """Arguments for `lookup_web`."""
+
+    model_config = ConfigDict(extra="forbid")
+    query: str = Field(
+        ...,
+        min_length=1,
+        max_length=250,
+        description="Consulta factual curta para pesquisar no SearXNG sem abrir o navegador.",
+    )
+
+
+class ShowTextWindowArgs(BaseModel):
+    """Arguments for `show_text_window`."""
+
+    model_config = ConfigDict(extra="forbid")
+    title: str = Field(..., min_length=1, max_length=120, description="Título da janela de exibição.")
+    content: str = Field(..., min_length=1, description="Texto completo a exibir para leitura e cópia.")
+
+
 def register_core_actions(registry: FunctionRegistry, deps: ActionDependencies) -> None:
     """Register built-in safe core actions."""
 
@@ -203,6 +223,22 @@ def register_core_actions(registry: FunctionRegistry, deps: ActionDependencies) 
         category="core",
     )
 
+    def lookup_web(args: LookupWebArgs) -> ActionResult:
+        from panda import research
+
+        clean_query = args.query.strip()
+        if research.sensitive(clean_query):
+            return ActionResult(
+                success=False,
+                error_code="sensitive_query",
+                message="Não posso pesquisar dados pessoais ou sensíveis na internet.",
+            )
+        return ActionResult(
+            success=True,
+            message=f"Consulta preparada para pesquisa local: '{clean_query}'.",
+            data={"lookup_query": clean_query},
+        )
+
     registry.register(
         name="open_and_write_task",
         description=(
@@ -211,6 +247,37 @@ def register_core_actions(registry: FunctionRegistry, deps: ActionDependencies) 
         ),
         args_model=OpenAndWriteTaskArgs,
         handler=open_and_write_task,
+        safety_level=SafetyLevel.SAFE,
+        requires_confirmation=False,
+        category="core",
+    )
+
+    def show_text_window(args: ShowTextWindowArgs) -> ActionResult:
+        return ActionResult(
+            success=True,
+            message=f"Abri a janela '{args.title}' com o texto para você copiar.",
+            data={"title": args.title, "content": args.content},
+        )
+
+    registry.register(
+        name="lookup_web",
+        description=(
+            "Pesquisa um fato curto automaticamente no SearXNG sem abrir o navegador. "
+            "Use quando não tiver certeza absoluta sobre bandas, músicas, letras, datas, "
+            "eventos recentes ou erros técnicos."
+        ),
+        args_model=LookupWebArgs,
+        handler=lookup_web,
+        safety_level=SafetyLevel.SAFE,
+        requires_confirmation=False,
+        category="core",
+    )
+
+    registry.register(
+        name="show_text_window",
+        description="Abre uma janela flutuante acima de tudo com um texto, resumo, código ou receita para o usuário ler e copiar.",
+        args_model=ShowTextWindowArgs,
+        handler=show_text_window,
         safety_level=SafetyLevel.SAFE,
         requires_confirmation=False,
         category="core",

@@ -198,6 +198,13 @@ def test_apps_view_crud_shell_rejection_and_discovery_sync(
         assert updated is not None and updated.aliases == ["musica", "spot"]
 
         # Delete selected app
+        from PySide6.QtWidgets import QMessageBox
+
+        monkeypatch.setattr(
+            QMessageBox,
+            "question",
+            lambda *_a, **_kw: QMessageBox.StandardButton.Yes,
+        )
         assert view.delete_selected() is True
         assert view.table.rowCount() == 0
         assert apps_repo.list_all() == []

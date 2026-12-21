@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 
-from PySide6.QtCore import Qt, QTimer, Slot
+from PySide6.QtCore import Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -31,6 +31,7 @@ from panda.core.orchestrator import (
 from panda.core.task_runner import TaskStatus
 from panda.gui.floating_avatar import FloatingAvatarWidget
 from panda.gui.hotkey import GlobalHotkeyManager
+from panda.gui.quick_dialogs import QuickInputDialog, TextDisplayDialog
 from panda.gui.theme import build_app_stylesheet, create_panda_icon
 from panda.gui.tray import PandaTrayIcon
 from panda.gui.vision import VisionCapture
@@ -49,6 +50,9 @@ from panda.tts.kokoro_tts import KokoroTTSEngine
 
 class MainWindow(QMainWindow):
     """Janela principal PySide6 integrando as 7 visões, worker, bandeja e atalho global."""
+
+    _show_text_window_sig = Signal(str, str)
+    _request_user_input_sig = Signal(str, str, object, object)
 
     def __init__(
         self,
@@ -99,6 +103,11 @@ class MainWindow(QMainWindow):
         self.cancel_vision_shortcut.setEnabled(False)
         self.cancel_vision_shortcut.activated.connect(self._cancel_vision)
         self.orchestrator.vision_capture = self.vision.capture
+        self._show_text_window_sig.connect(self._open_text_display_dialog)
+        self._request_user_input_sig.connect(self._open_quick_input_dialog)
+        self._text_dialogs: list[TextDisplayDialog] = []
+        self.orchestrator.on_show_text_window = self._emit_show_text_window
+        self.orchestrator.on_request_user_input = self._request_user_input_blocking
         self.worker = PipelineWorker(self.orchestrator)
         self._writing = False
         self._writing_stopped = False
@@ -293,6 +302,41 @@ class MainWindow(QMainWindow):
             elif current is self.routines_view:
                 self.routines_view.refresh_actions_catalog()
                 self.routines_view.refresh()
+
+    def _emit_show_text_window(self, title: str, content: str) -> None:
+        self._show_text_window_sig.emit(str(title), str(content))
+
+    @Slot(str, str)
+    def _open_text_display_dialog(self, title: str, content: str) -> None:
+        dlg = TextDisplayDialog(title, content, self)
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self._text_dialogs.append(dlg)
+        dlg.destroyed.connect(lambda *_a, d=dlg: self._text_dialogs.remove(d) if d in self._text_dialogs else None)
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def _request_user_input_blocking(self, prompt: str, mode: str = "text") -> str | None:
+        if self._is_shut_down:
+            return None
+        done = threading.Event()
+        holder: dict[str, str | None] = {"value": None}
+        if threading.current_thread() is threading.main_thread():
+            self._open_quick_input_dialog(prompt, mode, holder, done)
+            return holder["value"]
+        self._request_user_input_sig.emit(str(prompt), str(mode), holder, done)
+        done.wait()
+        return holder["value"]
+
+    @Slot(str, str, object, object)
+    def _open_quick_input_dialog(self, prompt: str, mode: str, holder: dict, done: threading.Event) -> None:
+        try:
+            safe_mode = mode if mode in {"text", "folder", "file"} else "text"
+            dlg = QuickInputDialog(prompt, mode=safe_mode, parent=self)  # type: ignore[arg-type]
+            dlg.exec()
+            holder["value"] = dlg.result_text()
+        finally:
+            done.set()
 
     @Slot()
     def _interrupt_speech(self) -> None:
@@ -768,6 +812,14 @@ class MainWindow(QMainWindow):
         if self._is_shut_down:
             return
         self._is_shut_down = True
+        self.orchestrator.on_show_text_window = None
+        self.orchestrator.on_request_user_input = None
+        for dlg in list(self._text_dialogs):
+            try:
+                dlg.close()
+            except RuntimeError:
+                pass
+        self._text_dialogs.clear()
         if self._writing:
             self.orchestrator.cancel_writing()
         self._cancel_followup()

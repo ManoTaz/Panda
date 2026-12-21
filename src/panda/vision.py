@@ -29,6 +29,110 @@ class Request:
     copy: bool = False
     focused: bool = False
     spatial: bool = False
+    monitor_hint: str = "primary"
+
+
+def detect_monitor_hint(text: str) -> str:
+    """Detecta qual monitor o usuário pediu: 'primary' (padrão), 'secondary' ou 'all'."""
+    t = (text or "").casefold()
+    if re.search(r"\b(?:todos os monitores|dois monitores|ambos os monitores)\b", t):
+        return "all"
+    if re.search(r"\b(?:monitor\s*2|segundo monitor|monitor secund[aá]rio|outro monitor)\b", t):
+        return "secondary"
+    return "primary"
+
+
+_WINDOWS_USER_PATH_RE = re.compile(r"[A-Za-z]:\\Users\\[^\\\s\"']+(?:\\[^\s\"']+)*", re.IGNORECASE)
+_POSIX_USER_PATH_RE = re.compile(r"/(?:Users|home)/[^\s\"']+")
+_EMAIL_RE = re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b")
+_PRIVATE_IP_RE = re.compile(
+    r"\b(?:127\.0\.0\.1|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|"
+    r"192\.168\.\d{1,3}\.\d{1,3}|"
+    r"172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b"
+)
+_SECRET_TOKEN_RE = re.compile(
+    r"\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|AIza[A-Za-z0-9_-]{10,})\b"
+    r"|Bearer\s+[A-Za-z0-9._-]{8,}",
+    re.IGNORECASE,
+)
+_CPF_RE = re.compile(r"\b\d{3}\.?\d{3}\.?\d{3}-?\d{2}\b")
+_PHONE_RE = re.compile(r"(?:\+?55\s?)?\(?\d{2}\)?\s?\d{4,5}-\d{4}\b")
+
+
+def sanitize_screen_query(text: str, *, max_chars: int = 200) -> str:
+    """Remove dados pessoais (caminhos de usuário, e-mails, IPs privados, tokens, CPF/telefone)."""
+    cleaned = str(text or "")
+    cleaned = _WINDOWS_USER_PATH_RE.sub("<path>", cleaned)
+    cleaned = _POSIX_USER_PATH_RE.sub("<path>", cleaned)
+    cleaned = _SECRET_TOKEN_RE.sub("", cleaned)
+    cleaned = _EMAIL_RE.sub("", cleaned)
+    cleaned = _PRIVATE_IP_RE.sub("", cleaned)
+    cleaned = _CPF_RE.sub("", cleaned)
+    cleaned = _PHONE_RE.sub("", cleaned)
+    cleaned = " ".join(cleaned.split()).strip(" .,-:;\"'")
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[:max_chars].rsplit(" ", 1)[0].strip()
+    return cleaned
+
+
+_VISION_RESEARCH_RE = re.compile(
+    r"(?:pesquis\w*|busqu\w*|procur\w*).*(?:erro|tela|monitor|m[uú]sica)"
+    r"|(?:olha|olhe|leia|l[eê]|veja|v[eê]|analis\w*).*(?:tela|monitor).*(?:pesquis\w*|busqu\w*|procur\w*)",
+    re.IGNORECASE,
+)
+
+
+def parse_vision_research_request(text: str) -> dict[str, str] | None:
+    """Reconhece pedidos combinados de Visão + Pesquisa (ex.: erro ou música na tela)."""
+    cleaned = " ".join((text or "").strip().split())
+    if not cleaned:
+        return None
+    if re.search(r"\b(?:n[ãa]o|nunca|sem capturar|sem olhar)\b", cleaned, re.IGNORECASE):
+        return None
+    if not re.search(r"\b(?:tela|monitor)\b", cleaned, re.IGNORECASE):
+        return None
+    if not _VISION_RESEARCH_RE.search(cleaned):
+        return None
+    low = cleaned.casefold()
+    if re.search(r"\b(?:erro|falha|exce[çc][ãa]o|bug|c[oó]digo)\b", low):
+        kind = "error"
+    elif re.search(r"\b(?:m[uú]sica|letra|artista|can[çc][ãa]o)\b", low):
+        kind = "music"
+    else:
+        kind = "general"
+    return {
+        "goal": cleaned,
+        "monitor_hint": detect_monitor_hint(cleaned),
+        "kind": kind,
+    }
+
+
+def extract_screen_query(
+    interpreter,
+    image: "Image",
+    *,
+    kind: str = "general",
+    user_text: str = "",
+) -> str:
+    """Extrai localmente apenas uma consulta curta e sanitizada (nunca envia a tela inteira)."""
+    if kind == "error":
+        prompt = (
+            "Extraia apenas a mensagem ou código de erro principal visível na imagem "
+            "para uma busca curta na web. Não inclua nomes de usuários, caminhos pessoais, "
+            "e-mails, tokens nem contexto extra. Máximo 160 caracteres."
+        )
+    elif kind == "music":
+        prompt = (
+            "Extraia apenas o nome da música e o artista visíveis na imagem para busca curta. "
+            "Máximo 120 caracteres."
+        )
+    else:
+        prompt = (
+            f"Com base na imagem e no pedido ({user_text[:120]}), escreva apenas uma consulta "
+            "curta e objetiva de busca na web, sem dados pessoais. Máximo 160 caracteres."
+        )
+    raw = analyze(interpreter, prompt, [image])
+    return sanitize_screen_query(raw)
 
 
 @dataclass(frozen=True)
@@ -86,7 +190,8 @@ def _intent(text: str) -> Request | None:
     spatial = focused and bool(re.search(
         r"\b(?:discord|sala|lobby|canal|participantes|reuniao|tabela|coluna|linha|lista|ao lado|acima|abaixo|onde)\b",
         text))
-    return Request(mode, ocr or focused, verbatim and not focused, copy, focused, spatial)
+    return Request(mode, ocr or focused, verbatim and not focused, copy, focused, spatial,
+                   monitor_hint=detect_monitor_hint(text))
 
 
 _FORMAT = {"type": "object", "properties": {

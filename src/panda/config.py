@@ -24,6 +24,7 @@ OVERRIDABLE_SETTING_KEYS: tuple[str, ...] = (
     "conversation_timeout_s",
     "conversation_temporary",
     "conversation_roots",
+    "knowledge_base_enabled",
     "ollama_base_url",
     "ollama_model",
     "ollama_timeout_s",
@@ -131,6 +132,7 @@ class PandaConfig(BaseModel):
     followup_limit: int = Field(default=5, ge=1, le=10)
     conversation_temporary: bool = True
     conversation_roots: list[Path] = Field(default_factory=list)
+    knowledge_base_enabled: bool = False
     confirmation_ttl_seconds: int = Field(default=60, ge=1)
 
     @model_validator(mode="before")

@@ -139,6 +139,25 @@ def _load_image(path: str) -> Image.Image:
         return ImageOps.exif_transpose(im).convert("RGB")
 
 
+def select_screen(screens, primary, hint: str = "primary"):
+    """Seleciona monitor automaticamente sem diálogo (primário por padrão)."""
+    if not screens:
+        return None
+    if hint == "secondary":
+        for screen in screens:
+            if screen is not primary:
+                return screen
+    return primary if primary in screens else screens[0]
+
+
+def _parse_screen_mode(mode: str) -> tuple[str, str]:
+    """Separa `mode` (ex.: 'screen:secondary') em `(base_mode, monitor_hint)`."""
+    if ":" in mode:
+        base, hint = mode.split(":", 1)
+        return base, hint
+    return mode, "primary"
+
+
 class VisionCapture(QObject):
     requested = Signal(str, str, object)
 
@@ -207,11 +226,16 @@ class VisionCapture(QObject):
         layout.addWidget(buttons)
         return options[box.currentIndex()][1] if self._exec(dlg) else None
 
-    def _screen(self, mode, title):
+    def _screen(self, mode, title, monitor_hint: str | None = None):
+        hint = monitor_hint or getattr(self, "_current_monitor_hint", "primary")
         owner = self.parent()
-        screens = [(f"Monitor {i} — {s.name()}", s)
-                   for i, s in enumerate(QApplication.screens(), 1)]
-        screen = self._choose(title, screens)
+        all_screens = list(QApplication.screens())
+        primary = QApplication.primaryScreen()
+        if hint == "choose":
+            screens = [(f"Monitor {i} — {s.name()}", s) for i, s in enumerate(all_screens, 1)]
+            screen = self._choose(title, screens)
+        else:
+            screen = select_screen(all_screens, primary, hint)
         if screen is None:
             return None
         visible = owner.isVisible() and not owner.isMinimized()
@@ -235,7 +259,8 @@ class VisionCapture(QObject):
                 owner.show()
 
     def _select(self, mode, prompt):
-        if mode not in {"screen", "window", "region", "image", "compare"}:
+        base_mode, _hint = _parse_screen_mode(mode)
+        if base_mode not in {"screen", "window", "region", "image", "compare"}:
             return []
         images = []
         try:
@@ -275,7 +300,12 @@ class VisionCapture(QObject):
                 except Exception as exc:
                     raise ValueError("Janela indisponível para captura.") from exc
             else:
-                image = self._screen(source, title)
+                base_mode, monitor_hint = _parse_screen_mode(source)
+                self._current_monitor_hint = monitor_hint
+                try:
+                    image = self._screen(base_mode, title)
+                finally:
+                    self._current_monitor_hint = "primary"
                 if image is None:
                     return []
             images.append(image)

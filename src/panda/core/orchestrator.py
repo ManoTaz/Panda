@@ -24,7 +24,12 @@ from panda.ai.base import (
 )
 from panda.ai.ollama_client import OllamaInterpreter
 from panda.ai.tool_catalog_runtime import interpret_dynamic
-from panda.vision import VisionSession
+from panda.vision import (
+    VisionSession,
+    extract_screen_query,
+    parse_vision_research_request,
+    sanitize_screen_query,
+)
 from panda.vision import Request as VisionRequest
 from panda import desktop_input, research
 from panda.documents import save_document
@@ -332,6 +337,8 @@ class PandaOrchestrator:
         self._writing_cancel = threading.Event()
         self._last_insertion = None
         self.on_writing_preview: Callable[[str], None] | None = None
+        self.on_show_text_window: Callable[[str, str], None] | None = None
+        self.on_request_user_input: Callable[[str, str], str | None] | None = None
         self.uia_observer: Callable[[], Any] | None = None
         self.task_runner = TaskRunner()
         self.vision_capture: Callable | None = None
@@ -1039,6 +1046,11 @@ class PandaOrchestrator:
                 result = self._research_reply(message, speak, transcript=transcript)
                 result.verification = outcome
                 return result
+            # Fase 3.1 — Ponte segura Visão -> Pesquisa (erro/música/info na tela)
+            vr = parse_vision_research_request(cleaned)
+            if vr is not None:
+                return self._run_vision_research(vr, transcript, speak)
+
             # Fase 2.3 — Tarefas compostas (antes de writing/desktop_input que exigem janela já focada)
             if self.task_runner.active_task is None:
                 composite = parse_composite_task(cleaned)
@@ -1083,6 +1095,28 @@ class PandaOrchestrator:
         pending_topic = self._pending_clarification
         routed = voice_request(cleaned) if source == "voice" else cleaned
         search = research.parse_query(routed)
+        if search is not None and search.query:
+            if re.search(
+                r"\b(?:dela|dele|disso|isso|essa musica|esse erro|essa imagem)\b",
+                normalize_phrase(search.query),
+            ):
+                ref_text = ""
+                if self._recent_reply is not None and time.monotonic() < self._recent_reply[0]:
+                    ref_text = self._recent_reply[1]
+                else:
+                    recent = self.context_window.get_recent_turns()
+                    if recent:
+                        ref_text = recent[-1].assistant_message
+                if ref_text:
+                    enriched = sanitize_screen_query(f"{search.query} {ref_text[:120]}")
+                    if enriched:
+                        search = research.SearchRequest(
+                            enriched,
+                            search.browser,
+                            search.deep,
+                            search.links,
+                            search.document,
+                        )
         if (not search and not pending_topic and getattr(self._turn, "question", False)
                 and self.config.followup_context):
             turns = self.context_window.get_recent_turns()
@@ -1139,6 +1173,12 @@ class PandaOrchestrator:
                                               message="Análise cancelada.", transcript=transcript)
                     self._set_state(AssistantState.RESPONDING)
                     self._speak_safely(answer.speech, speak=speak)
+                    # Mantém contexto visual apenas em RAM (nunca gravado no histórico SQLite).
+                    self.context_window.add_turn(
+                        user_text=cleaned,
+                        assistant_message=answer.message,
+                        actions_executed=["vision"],
+                    )
                     return PipelineResult(state=AssistantState.IDLE, status="reply",
                                           message=answer.message, transcript=transcript)
                 finally:
@@ -1221,6 +1261,16 @@ class PandaOrchestrator:
             )
 
         if isinstance(interpretation, DirectReply):
+            if not interpretation.message.strip() and interpretation.end_session:
+                self._set_state(AssistantState.IDLE)
+                return PipelineResult(
+                    state=AssistantState.IDLE,
+                    status="silence",
+                    transcript=transcript,
+                    message="",
+                    expects_reply=False,
+                    end_session=True,
+                )
             self.context_window.add_turn(
                 user_text=raw_input_for_history,
                 assistant_message=interpretation.message,
@@ -1285,6 +1335,35 @@ class PandaOrchestrator:
 
         # ExecuteActions
         if isinstance(interpretation, ExecuteActions):
+            if interpretation.calls and interpretation.calls[0].name == "show_text_window":
+                try:
+                    spec_sw, validated_sw = self.registry.validate_call(
+                        "show_text_window",
+                        interpretation.calls[0].arguments,
+                    )
+                    if callable(self.on_show_text_window):
+                        self.on_show_text_window(validated_sw.title, validated_sw.content)
+                    res_sw = spec_sw.handler(validated_sw)
+                    return self._research_reply(res_sw.message, speak, transcript=transcript, status="reply")
+                except (ActionNotFoundError, ActionValidationError):
+                    pass
+            if interpretation.calls and interpretation.calls[0].name == "lookup_web":
+                try:
+                    _spec, validated_lw = self.registry.validate_call(
+                        "lookup_web",
+                        interpretation.calls[0].arguments,
+                    )
+                    query = validated_lw.query.strip()
+                    if research.sensitive(query):
+                        return self._research_reply(
+                            "Não posso pesquisar dados pessoais ou sensíveis na internet.",
+                            speak,
+                            transcript=transcript,
+                            status="reply",
+                        )
+                    return self._execute_vision_search(query, transcript, speak)
+                except (ActionNotFoundError, ActionValidationError):
+                    pass
             if interpretation.calls and interpretation.calls[0].name == "research_and_write_task":
                 try:
                     _spec, validated_rw = self.registry.validate_call(
@@ -1801,6 +1880,103 @@ class PandaOrchestrator:
         task_res = self.task_runner.start(plan)
         return self._task_run_to_result(task_res, transcript, speak)
 
+    def _run_vision_research(
+        self,
+        vr: dict[str, str],
+        transcript: str | None,
+        speak: bool,
+    ) -> PipelineResult:
+        if self.vision_capture is None:
+            return self._research_reply(
+                "Abra a interface da Panda para capturar a tela.",
+                speak,
+                transcript=transcript,
+            )
+        self._set_state(AssistantState.VISION)
+        mode = f"screen:{vr['monitor_hint']}"
+        images = []
+        try:
+            images = self.vision_capture(mode, vr["goal"])
+            if not images or self._cancelled():
+                return self._research_reply("Captura cancelada.", speak, transcript=transcript, status="cancelled")
+            query = extract_screen_query(
+                self.interpreter,
+                images[0],
+                kind=vr["kind"],
+                user_text=vr["goal"],
+            )
+        except Exception as exc:
+            return self._research_reply(
+                f"Não consegui analisar a tela: {exc}",
+                speak,
+                transcript=transcript,
+                status="execution_error",
+            )
+        finally:
+            for im in images:
+                try:
+                    im.close()
+                except Exception:
+                    pass
+
+        if not query:
+            return self._research_reply(
+                "Não consegui extrair uma consulta clara da tela. Tente aproximar ou recortar a área.",
+                speak,
+                transcript=transcript,
+            )
+
+        if research.sensitive(query):
+            prompt = (
+                f"A consulta extraída da tela pode conter informação sensível:\n\n"
+                f"\"{query}\"\n\nDeseja pesquisar esse texto?"
+            )
+            return self._research_prompt(
+                "pesquisar_tela_sensivel",
+                {"query": query},
+                prompt,
+                "voice" if transcript else "text",
+                transcript,
+                speak,
+            )
+
+        return self._execute_vision_search(query, transcript, speak)
+
+    def _execute_vision_search(
+        self,
+        query: str,
+        transcript: str | None,
+        speak: bool,
+    ) -> PipelineResult:
+        self._set_state(AssistantState.RESEARCH)
+        endpoint = self.settings_repo.get("searxng_url", research.DEFAULT_URL)
+        try:
+            result = research.search(
+                query,
+                endpoint,
+                self.interpreter,
+                self._cancelled,
+                deep=False,
+            )
+        except (research.SearchFailure, RuntimeError) as exc:
+            return self._research_reply(
+                f"Não consegui concluir a pesquisa para '{query}': {exc}",
+                speak,
+                transcript=transcript,
+                status="execution_error",
+            )
+        self.context_window.add_turn(
+            user_text=transcript or query,
+            assistant_message=result.answer,
+            actions_executed=["lookup_web"],
+        )
+        return self._research_reply(
+            result.answer,
+            speak,
+            transcript=transcript,
+            sources=result.sources,
+        )
+
     def _run_open_and_write_task(
         self,
         parsed: dict[str, str],
@@ -1926,6 +2102,11 @@ class PandaOrchestrator:
                 message=msg,
                 error_message=msg,
             )
+
+        if pending.action_name == "pesquisar_tela_sensivel":
+            if not approved or self._cancelled():
+                return self._research_reply("Pesquisa cancelada.", speak, status="cancelled")
+            return self._execute_vision_search(str(pending.arguments["query"]), None, speak)
 
         if pending.action_name == "inserir_rascunho":
             if not approved or self._cancelled():

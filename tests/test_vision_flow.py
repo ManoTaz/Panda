@@ -49,7 +49,9 @@ def test_routes(app, question, mode):
     assert app.vision_capture.call_args.args[0] == mode
     assert AssistantState.VISION in states
     assert app.state == AssistantState.IDLE
-    assert not app.context_window.get_recent_turns()
+    turns = app.context_window.get_recent_turns()
+    assert len(turns) == 1 and turns[0].actions_executed == ["vision"]
+    assert not app.history_repo.list_recent(limit=5)
     app.interpreter.interpret.assert_not_called()
     app.history_repo.record.assert_not_called()
 
