@@ -50,6 +50,7 @@ class Routine(BaseModel):
     description: str = ""
     trigger_phrases: list[str] = Field(default_factory=list)
     steps: list[RoutineStep] = Field(default_factory=list)
+    target_app: str | None = None
     enabled: bool = True
     created_at: str = ""
     updated_at: str = ""

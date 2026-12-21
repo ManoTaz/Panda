@@ -17,6 +17,9 @@ from panda.storage.models import Routine
 from panda.storage.repositories import normalize_text
 
 
+MAX_APP_MACRO_STEPS = 8
+
+
 class RunRoutineArgs(BaseModel):
     """Arguments for `run_routine`."""
 
@@ -126,6 +129,16 @@ def register_routines_actions(registry: FunctionRegistry, deps: ActionDependenci
                 ),
             )
 
+        if routine.target_app and len(routine.steps) > MAX_APP_MACRO_STEPS:
+            return ActionResult(
+                success=False,
+                error_code="macro_too_long",
+                message=(
+                    f"A macro '{routine.name}' para '{routine.target_app}' excede o limite "
+                    f"de {MAX_APP_MACRO_STEPS} passos ({len(routine.steps)} configurados)."
+                ),
+            )
+
         follow_up_calls: list[ToolCall] = []
         for idx, step in enumerate(routine.steps, start=1):
             try:
@@ -146,6 +159,30 @@ def register_routines_actions(registry: FunctionRegistry, deps: ActionDependenci
                     arguments=dict(step.arguments),
                     continue_on_error=bool(step.continue_on_error),
                 )
+            )
+
+        preview_lines = [
+            f"{idx}. {step.action_name}"
+            for idx, step in enumerate(routine.steps, start=1)
+        ]
+        if routine.target_app:
+            return ActionResult(
+                success=True,
+                message=(
+                    f"Prévia da macro '{routine.name}' para '{routine.target_app}' "
+                    f"({len(routine.steps)} passo(s)): " + "; ".join(preview_lines) + "."
+                ),
+                data={
+                    "routine_id": routine.id,
+                    "routine_name": routine.name,
+                    "target_app": routine.target_app,
+                    "requires_preview": True,
+                    "preview_lines": preview_lines,
+                    "steps_count": len(routine.steps),
+                    "actions": [s.action_name for s in routine.steps],
+                },
+                follow_up_calls=follow_up_calls,
+                context_updates={"last_routine": routine.name, "last_app": routine.target_app},
             )
 
         return ActionResult(
@@ -214,4 +251,4 @@ def register_routines_actions(registry: FunctionRegistry, deps: ActionDependenci
     )
 
 
-__all__ = ["register_routines_actions"]
+__all__ = ["MAX_APP_MACRO_STEPS", "register_routines_actions"]

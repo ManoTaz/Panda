@@ -36,6 +36,12 @@ def main(data_dir: Path | None = None, *, choose: bool = False) -> int:
     if data_dir is None:
         return 0
     orchestrator, db = build_orchestrator(data_dir=data_dir)
+    from panda.services.ollama_launcher import ensure_ollama_running_async
+
+    ensure_ollama_running_async(
+        orchestrator.config.ollama_base_url,
+        auto_start=orchestrator.config.ollama_auto_start,
+    )
     icon = create_panda_icon()
     hotkey_manager = GlobalHotkeyManager(hotkey_id=1)
     mute_hotkey_manager = GlobalHotkeyManager(hotkey_id=2)

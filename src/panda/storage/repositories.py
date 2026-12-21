@@ -438,6 +438,8 @@ class RoutinesRepo:
     def _row_to_model(row: sqlite3.Row) -> Routine:
         raw_steps = json.loads(row["steps_json"])
         steps = [RoutineStep.model_validate(item) for item in raw_steps]
+        target_app_raw = row["target_app"] if "target_app" in row.keys() else None
+        target_app = str(target_app_raw).strip() or None if target_app_raw is not None else None
         return Routine(
             id=int(row["id"]),
             name=str(row["name"]),
@@ -445,6 +447,7 @@ class RoutinesRepo:
             description=str(row["description"]),
             trigger_phrases=json.loads(row["trigger_phrases_json"]),
             steps=steps,
+            target_app=target_app,
             enabled=bool(row["enabled"]),
             created_at=str(row["created_at"]),
             updated_at=str(row["updated_at"]),
@@ -461,6 +464,7 @@ class RoutinesRepo:
             ensure_ascii=False,
         )
         enabled_int = 1 if routine.enabled else 0
+        target_app = routine.target_app.strip() or None if routine.target_app else None
 
         with self._db.transaction() as conn:
             existing: sqlite3.Row | None = None
@@ -485,6 +489,7 @@ class RoutinesRepo:
                         description = ?,
                         trigger_phrases_json = ?,
                         steps_json = ?,
+                        target_app = ?,
                         enabled = ?,
                         updated_at = ?
                     WHERE id = ?
@@ -495,6 +500,7 @@ class RoutinesRepo:
                         routine.description,
                         triggers_json,
                         steps_json,
+                        target_app,
                         enabled_int,
                         now,
                         routine_id,
@@ -506,9 +512,9 @@ class RoutinesRepo:
                     """
                     INSERT INTO routines (
                         name, normalized_name, description, trigger_phrases_json,
-                        steps_json, enabled, created_at, updated_at
+                        steps_json, target_app, enabled, created_at, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         clean_name,
@@ -516,6 +522,7 @@ class RoutinesRepo:
                         routine.description,
                         triggers_json,
                         steps_json,
+                        target_app,
                         enabled_int,
                         created_at,
                         now,

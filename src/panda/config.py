@@ -27,6 +27,7 @@ OVERRIDABLE_SETTING_KEYS: tuple[str, ...] = (
     "ollama_base_url",
     "ollama_model",
     "ollama_timeout_s",
+    "ollama_auto_start",
     "whisper_model",
     "whisper_device",
     "whisper_compute_type",
@@ -82,6 +83,7 @@ class PandaConfig(BaseModel):
     ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_model: str = "gemma4:12b"
     ollama_timeout_s: float = Field(default=30.0, gt=0)
+    ollama_auto_start: bool = True
 
     whisper_model: str = "small"
     whisper_device: str = "auto"

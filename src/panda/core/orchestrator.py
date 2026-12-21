@@ -36,6 +36,16 @@ from panda import writing, writing_input, verification
 from panda.audio.wake_word import normalize_phrase
 from panda.config import PandaConfig, load_effective_config
 from panda.core.context import ContextWindow
+from panda.core.task_runner import (
+    StepResult,
+    TaskPlan,
+    TaskRunner,
+    TaskRunResult,
+    TaskStatus,
+    TaskStep,
+    build_research_write_plan,
+    parse_composite_task,
+)
 from panda.registry.registry import FunctionRegistry
 from panda.registry.schema import (
     ActionDependencies,
@@ -321,6 +331,7 @@ class PandaOrchestrator:
         self._last_insertion = None
         self.on_writing_preview: Callable[[str], None] | None = None
         self.uia_observer: Callable[[], Any] | None = None
+        self.task_runner = TaskRunner()
         self.vision_capture: Callable | None = None
         self._vision = VisionSession()
         self._recent_reply = None
@@ -878,6 +889,35 @@ class PandaOrchestrator:
             self._set_state(AssistantState.IDLE)
             return PipelineResult(state=AssistantState.IDLE, status="silence", message="")
 
+        # Fase 2.3 — Controles de tarefa multi-etapas pausada/ativa
+        if self.task_runner.active_task is not None and not self.dictating:
+            if mode in {"cancelar tarefa", "cancela a tarefa", "cancelar a tarefa", "cancela tarefa"}:
+                task_res = self.task_runner.cancel()
+                return self._research_reply(task_res.message, speak, transcript=transcript, status="cancelled")
+            if self.task_runner.active_task.status == TaskStatus.PAUSED:
+                swap = re.fullmatch(
+                    r"(?:trocar destino para|troca(?:r)? o destino para|muda(?:r)?(?: o)? destino para|"
+                    r"escrev[ae] no|escrev[ae] na)\s+(.+?)[.!?]*",
+                    cleaned,
+                    re.IGNORECASE,
+                )
+                if swap:
+                    new_app = swap.group(1).strip()
+                    self.task_runner.update_target(new_app)
+                    self.task_runner.uia_observer = self.uia_observer
+                    task_res = self.task_runner.resume()
+                    return self._task_run_to_result(task_res, transcript, speak)
+                if mode in {"nao", "nao obrigado", "nao obrigada", "descartar", "cancelar"}:
+                    task_res = self.task_runner.resume(approved=False)
+                    return self._task_run_to_result(task_res, transcript, speak)
+                if mode in {
+                    "continuar", "pode continuar", "ja foquei", "sim", "pode inserir",
+                    "confirmar", "pode escrever", "pode colocar",
+                }:
+                    self.task_runner.uia_observer = self.uia_observer
+                    task_res = self.task_runner.resume(approved=True)
+                    return self._task_run_to_result(task_res, transcript, speak)
+
         # 1. Handle expired confirmation if any
         expired = self.confirmation_gate.pop_expired()
         if expired is not None:
@@ -1076,6 +1116,11 @@ class PandaOrchestrator:
                 finally:
                     self._set_state(AssistantState.IDLE)
 
+        # Fase 2.3 — Pedido composto: pesquise X, abra Y e escreva Z
+        composite = parse_composite_task(cleaned)
+        if composite is not None and self.task_runner.active_task is None:
+            return self._run_composite_task(composite, cleaned, transcript, speak)
+
         # 3. Handle pending clarification
         clarification_notes: list[str] = []
         raw_input_for_history = cleaned
@@ -1217,6 +1262,20 @@ class PandaOrchestrator:
 
         # ExecuteActions
         if isinstance(interpretation, ExecuteActions):
+            if interpretation.calls and interpretation.calls[0].name == "research_and_write_task":
+                try:
+                    _spec, validated_rw = self.registry.validate_call(
+                        "research_and_write_task",
+                        interpretation.calls[0].arguments,
+                    )
+                    parsed_rw = {
+                        "query": validated_rw.query,
+                        "target_app": validated_rw.target_app,
+                        "writing_prompt": validated_rw.writing_prompt,
+                    }
+                    return self._run_composite_task(parsed_rw, raw_input_for_history, transcript, speak)
+                except (ActionNotFoundError, ActionValidationError):
+                    pass
             if not interpretation.calls:
                 msg = interpretation.assistant_message or "Nenhuma ação selecionada."
                 history_id = self._record(
@@ -1493,6 +1552,153 @@ class PandaOrchestrator:
                 pass
             return self._research_reply("A seleção não trouxe dados suficientes para salvar.", speak)
         return self._research_reply(answer.message, speak, sources=pending.arguments.get("sources", ()))
+
+    def _task_run_to_result(
+        self,
+        task_res: TaskRunResult,
+        transcript: str | None,
+        speak: bool,
+    ) -> PipelineResult:
+        if task_res.task_status == TaskStatus.PAUSED:
+            self._set_state(AssistantState.AWAITING_CONFIRMATION)
+            self._speak_safely(task_res.message, speak=speak)
+            return PipelineResult(
+                state=AssistantState.AWAITING_CONFIRMATION,
+                status="awaiting_confirmation",
+                transcript=transcript,
+                message=task_res.message,
+                confirmation_prompt=task_res.pause_reason or task_res.message,
+                confirmation_label="Inserir",
+                verification=task_res.verification.value,
+            )
+        status = "cancelled" if task_res.task_status == TaskStatus.CANCELLED else "reply"
+        if task_res.task_status == TaskStatus.FAILED:
+            status = "execution_error"
+        res = self._research_reply(task_res.message, speak, transcript=transcript, status=status)
+        res.verification = task_res.verification.value
+        return res
+
+    def _run_composite_task(
+        self,
+        composite: dict[str, str],
+        goal: str,
+        transcript: str | None,
+        speak: bool,
+    ) -> PipelineResult:
+        self.task_runner.uia_observer = self.uia_observer
+
+        def _handle_research(plan: TaskPlan, step: TaskStep) -> StepResult:
+            query = str(step.params.get("query") or plan.shared_data.get("query") or "")
+            if len(query) > 350 or research.sensitive(query):
+                return StepResult(
+                    verification=verification.VerificationStatus.FAILED,
+                    message="A consulta contém dados sensíveis ou é longa demais.",
+                    failed=True,
+                )
+            endpoint = self.settings_repo.get("searxng_url", research.DEFAULT_URL)
+            result = research.search(query, endpoint)
+            summary = "\n".join(
+                f"- {item.title}: {item.snippet}" for item in result.results[:5]
+            )
+            plan.shared_data["research_summary"] = summary
+            plan.shared_data["sources"] = [(item.title, item.url) for item in result.results[:5]]
+            return StepResult(output=summary, message="Pesquisa concluída.")
+
+        def _handle_prepare_text(plan: TaskPlan, step: TaskStep) -> StepResult:
+            summary = str(plan.shared_data.get("research_summary") or "")
+            query = str(plan.shared_data.get("query") or "")
+            draft = f"Resumo — {query}\n\n{summary}" if summary else f"Resumo sobre {query}."
+            plan.shared_data["draft_text"] = draft
+            if self.on_writing_preview:
+                try:
+                    self.on_writing_preview(draft)
+                except Exception:
+                    pass
+            return StepResult(output=draft, message="Prévia preparada.")
+
+        def _handle_open_or_focus(plan: TaskPlan, step: TaskStep) -> StepResult:
+            target_app = str(step.params.get("target_app") or plan.shared_data.get("target_app") or "")
+            if "open_app" in self.registry:
+                try:
+                    spec, validated = self.registry.validate_call("open_app", {"name": target_app})
+                    spec.handler(validated)
+                except Exception:
+                    pass
+            if callable(self.uia_observer):
+                ready = verification.verify_window_ready(
+                    self.uia_observer,
+                    expected_process=target_app,
+                )
+                if ready.status == verification.VerificationStatus.VERIFIED:
+                    try:
+                        snap = self.uia_observer()
+                        plan.shared_data["target_hwnd"] = snap.hwnd
+                    except Exception:
+                        pass
+                else:
+                    return StepResult(
+                        verification=ready.status,
+                        message=ready.message,
+                        pause=True,
+                        pause_reason=ready.message,
+                    )
+            return StepResult(output=target_app, message=f"Aplicativo alvo pronto: {target_app}.")
+
+        def _handle_confirm_preview(plan: TaskPlan, step: TaskStep) -> StepResult:
+            draft = str(plan.shared_data.get("draft_text") or "")
+            target_app = str(plan.shared_data.get("target_app") or "editor")
+            msg = f"Preparei a prévia para inserir no {target_app}:\n\n{draft}\n\nPosso inserir?"
+            return StepResult(
+                verification=verification.VerificationStatus.WAITING,
+                message=msg,
+                pause=True,
+                pause_reason="Aguardando confirmação da prévia.",
+            )
+
+        def _handle_insert_text(plan: TaskPlan, step: TaskStep) -> StepResult:
+            draft = str(plan.shared_data.get("draft_text") or "")
+            target = plan.shared_data.get("target_descriptor")
+            if target is None:
+                target = desktop_input.active_target()
+            verified = writing_input.insert(target, draft, original="")
+            if verified is True:
+                return StepResult(
+                    verification=verification.VerificationStatus.VERIFIED,
+                    output=True,
+                    message="Texto inserido e conferido no editor.",
+                )
+            if callable(self.uia_observer):
+                expected_hwnd = int(target[0]) if target else None
+                check = verification.verify_text_insertion(
+                    draft,
+                    self.uia_observer,
+                    expected_hwnd=expected_hwnd,
+                )
+                return StepResult(
+                    verification=check.status,
+                    output=verified,
+                    message=check.message,
+                )
+            return StepResult(
+                verification=verification.VerificationStatus.SENT,
+                output=verified,
+                message="Enviei o texto ao editor. Confira o resultado.",
+            )
+
+        self.task_runner.register_handler("research", _handle_research)
+        self.task_runner.register_handler("prepare_text", _handle_prepare_text)
+        self.task_runner.register_handler("open_or_focus_app", _handle_open_or_focus)
+        self.task_runner.register_handler("confirm_preview", _handle_confirm_preview)
+        self.task_runner.register_handler("insert_text", _handle_insert_text)
+
+        plan = build_research_write_plan(
+            goal=goal,
+            query=composite["query"],
+            target_app=composite["target_app"],
+            writing_prompt=composite["writing_prompt"],
+        )
+        task_res = self.task_runner.start(plan)
+        return self._task_run_to_result(task_res, transcript, speak)
 
     @_session_turn
     def confirm_pending(

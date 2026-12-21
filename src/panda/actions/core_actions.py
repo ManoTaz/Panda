@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 import panda
 from panda.registry.registry import FunctionRegistry
@@ -48,6 +48,19 @@ class GetAssistantInfoArgs(BaseModel):
     """Arguments for `get_assistant_info`."""
 
     model_config = ConfigDict(extra="forbid")
+
+
+class ResearchAndWriteTaskArgs(BaseModel):
+    """Arguments for `research_and_write_task`."""
+
+    model_config = ConfigDict(extra="forbid")
+    query: str = Field(..., min_length=1, description="Assunto a pesquisar na internet.")
+    target_app: str = Field(..., min_length=1, description="Aplicativo onde o texto será escrito (ex.: Ruby, Bloco de Notas).")
+    writing_prompt: str = Field(
+        default="escreva um resumo organizado",
+        min_length=1,
+        description="Instrução de escrita do resumo ou nota.",
+    )
 
 
 def register_core_actions(registry: FunctionRegistry, deps: ActionDependencies) -> None:
@@ -132,11 +145,39 @@ def register_core_actions(registry: FunctionRegistry, deps: ActionDependencies) 
         category="core",
     )
 
+    def research_and_write_task(args: ResearchAndWriteTaskArgs) -> ActionResult:
+        return ActionResult(
+            success=True,
+            message=(
+                f"Tarefa composta preparada: pesquisar '{args.query}' e escrever em '{args.target_app}'."
+            ),
+            data={
+                "composite_task": {
+                    "query": args.query.strip(),
+                    "target_app": args.target_app.strip(),
+                    "writing_prompt": args.writing_prompt.strip(),
+                }
+            },
+        )
+
     registry.register(
         name="get_assistant_info",
         description="Retorna informações do assistente Panda: versão, quantidade de ações registradas e preferências configuradas.",
         args_model=GetAssistantInfoArgs,
         handler=get_assistant_info,
+        safety_level=SafetyLevel.SAFE,
+        requires_confirmation=False,
+        category="core",
+    )
+
+    registry.register(
+        name="research_and_write_task",
+        description=(
+            "Executa uma tarefa composta segura: pesquisa um assunto na internet, prepara um resumo/nota, "
+            "abre ou foca o aplicativo alvo, mostra prévia para confirmação e insere o texto uma única vez."
+        ),
+        args_model=ResearchAndWriteTaskArgs,
+        handler=research_and_write_task,
         safety_level=SafetyLevel.SAFE,
         requires_confirmation=False,
         category="core",

@@ -116,6 +116,11 @@ class VoiceAISettingsView(QWidget):
         self.ollama_timeout_spin.setSuffix(" s")
         ollama_form.addRow("Timeout (segundos):", self.ollama_timeout_spin)
 
+        self.ollama_auto_start_checkbox = QCheckBox(
+            "Iniciar Ollama automaticamente com o Panda"
+        )
+        ollama_form.addRow("", self.ollama_auto_start_checkbox)
+
         layout.addWidget(ollama_group)
 
         # Grupo Whisper STT
@@ -449,6 +454,7 @@ class VoiceAISettingsView(QWidget):
         self.ollama_url_input.setText(cfg.ollama_base_url)
         self.ollama_model_input.setText(cfg.ollama_model)
         self.ollama_timeout_spin.setValue(float(cfg.ollama_timeout_s))
+        self.ollama_auto_start_checkbox.setChecked(bool(cfg.ollama_auto_start))
 
         self.whisper_model_combo.setCurrentText(cfg.whisper_model)
         dev_idx = self.whisper_device_combo.findText(cfg.whisper_device)
@@ -550,6 +556,7 @@ class VoiceAISettingsView(QWidget):
             "ollama_base_url": ollama_url,
             "ollama_model": ollama_model,
             "ollama_timeout_s": float(self.ollama_timeout_spin.value()),
+            "ollama_auto_start": self.ollama_auto_start_checkbox.isChecked(),
             "whisper_model": whisper_model,
             "whisper_device": whisper_device,
             "whisper_compute_type": whisper_compute,

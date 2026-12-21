@@ -28,7 +28,7 @@ _DOMAINS = (
     _domain(
         r"abr\w*|sites?|paginas?|favorit\w*|internet|web|google|youtube|"
         r"pesquis\w*|busc\w*|procur\w*|https?|www|\w+\.(?:com|org|net|br)",
-        "open_website search_web add_favorite_site",
+        "open_website search_web add_favorite_site research_and_write_task",
     ),
     _domain(
         r"janelas?|minimiz\w*|maximiz\w*|restaur\w*|foc\w*|monitores?|monitor|"

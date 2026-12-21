@@ -73,6 +73,7 @@ def _migration_v1(conn: sqlite3.Connection) -> None:
             description TEXT NOT NULL DEFAULT '',
             trigger_phrases_json TEXT NOT NULL DEFAULT '[]',
             steps_json TEXT NOT NULL,
+            target_app TEXT DEFAULT NULL,
             enabled INTEGER NOT NULL DEFAULT 1,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
@@ -85,6 +86,11 @@ def _migration_v1(conn: sqlite3.Connection) -> None:
         ON routines (normalized_name)
         """
     )
+    existing_cols = {
+        str(r[1]) for r in conn.execute("PRAGMA table_info(routines)").fetchall()
+    }
+    if "target_app" not in existing_cols:
+        conn.execute("ALTER TABLE routines ADD COLUMN target_app TEXT DEFAULT NULL")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS command_history (
