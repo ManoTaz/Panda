@@ -12,6 +12,7 @@ from panda.storage.database import DatabaseManager
 from panda.storage.models import (
     CommandHistoryEntry,
     FavoriteSite,
+    MemoryEntry,
     RegisteredApp,
     Routine,
     RoutineStep,
@@ -711,3 +712,113 @@ class HistoryRepo:
         with self._db.transaction() as conn:
             rows = conn.execute(sql, tuple(params)).fetchall()
         return [self._row_to_model(row) for row in rows]
+
+
+class MemoriesRepo:
+    """Repositório de memórias de longo prazo explícitas no cofre."""
+
+    def __init__(self, db: DatabaseManager) -> None:
+        self._db = db
+
+    @staticmethod
+    def _row_to_model(row: sqlite3.Row) -> MemoryEntry:
+        cat = str(row["category"] or "fato")
+        if cat not in {"preferencia", "projeto", "fato", "outro"}:
+            cat = "outro"
+        return MemoryEntry(
+            id=int(row["id"]),
+            category=cat,  # type: ignore[arg-type]
+            title=str(row["title"] or ""),
+            content=str(row["content"] or ""),
+            created_at=str(row["created_at"] or ""),
+            updated_at=str(row["updated_at"] or ""),
+        )
+
+    def add(self, entry: MemoryEntry) -> MemoryEntry:
+        now = _utc_now_iso()
+        created_at = entry.created_at or now
+        title = " ".join((entry.title or "").split()).strip()
+        content = (entry.content or "").strip()
+        category = entry.category if entry.category in {"preferencia", "projeto", "fato", "outro"} else "fato"
+        with self._db.transaction() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO long_term_memories (category, title, content, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (category, title, content, created_at, now),
+            )
+            row = conn.execute(
+                "SELECT * FROM long_term_memories WHERE id = ?",
+                (int(cur.lastrowid),),
+            ).fetchone()
+            assert row is not None
+            return self._row_to_model(row)
+
+    def list_all(self, *, limit: int | None = None) -> list[MemoryEntry]:
+        sql = "SELECT * FROM long_term_memories ORDER BY updated_at DESC, id DESC"
+        params: tuple[Any, ...] = ()
+        if limit is not None:
+            sql += " LIMIT ?"
+            params = (max(1, int(limit)),)
+        with self._db.transaction() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [self._row_to_model(r) for r in rows]
+
+    def search(self, query: str, *, limit: int = 20) -> list[MemoryEntry]:
+        clean = (query or "").strip()
+        if not clean:
+            return self.list_all(limit=limit)
+        like = f"%{clean}%"
+        with self._db.transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM long_term_memories
+                WHERE title LIKE ? OR content LIKE ? OR category LIKE ?
+                ORDER BY updated_at DESC, id DESC
+                LIMIT ?
+                """,
+                (like, like, like, max(1, int(limit))),
+            ).fetchall()
+        return [self._row_to_model(r) for r in rows]
+
+    def update(self, entry: MemoryEntry) -> MemoryEntry | None:
+        if entry.id is None:
+            return None
+        now = _utc_now_iso()
+        title = " ".join((entry.title or "").split()).strip()
+        content = (entry.content or "").strip()
+        category = entry.category if entry.category in {"preferencia", "projeto", "fato", "outro"} else "fato"
+        with self._db.transaction() as conn:
+            cur = conn.execute(
+                """
+                UPDATE long_term_memories
+                SET category = ?, title = ?, content = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (category, title, content, now, int(entry.id)),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute(
+                "SELECT * FROM long_term_memories WHERE id = ?",
+                (int(entry.id),),
+            ).fetchone()
+            return self._row_to_model(row) if row is not None else None
+
+    def delete(self, memory_id: int) -> bool:
+        with self._db.transaction() as conn:
+            cur = conn.execute("DELETE FROM long_term_memories WHERE id = ?", (int(memory_id),))
+            return cur.rowcount > 0
+
+    def delete_many(self, ids: list[int]) -> int:
+        clean_ids = [int(i) for i in ids if i is not None]
+        if not clean_ids:
+            return 0
+        placeholders = ",".join("?" for _ in clean_ids)
+        with self._db.transaction() as conn:
+            cur = conn.execute(
+                f"DELETE FROM long_term_memories WHERE id IN ({placeholders})",
+                tuple(clean_ids),
+            )
+            return int(cur.rowcount or 0)

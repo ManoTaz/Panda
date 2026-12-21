@@ -33,6 +33,7 @@ class InterpretationContext(BaseModel):
     available_apps: list[str] = Field(default_factory=list)
     available_sites: list[str] = Field(default_factory=list)
     available_routines: list[str] = Field(default_factory=list)
+    memories: list[str] = Field(default_factory=list)
     recent_entities: dict[str, Any] = Field(default_factory=dict)
     clarification_history: list[str] = Field(default_factory=list)
 

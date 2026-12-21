@@ -56,6 +56,17 @@ class Routine(BaseModel):
     updated_at: str = ""
 
 
+class MemoryEntry(BaseModel):
+    """Memória de longo prazo explícita salva no cofre do usuário."""
+
+    id: int | None = None
+    category: Literal["preferencia", "projeto", "fato", "outro"] = "fato"
+    title: str = ""
+    content: str = Field(..., min_length=1)
+    created_at: str = ""
+    updated_at: str = ""
+
+
 class CommandHistoryEntry(BaseModel):
     """Registro de execução e auditoria de comandos no histórico."""
 

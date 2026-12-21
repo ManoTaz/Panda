@@ -68,6 +68,7 @@ from panda.storage.models import CommandHistoryEntry
 from panda.storage.repositories import (
     AppsRepo,
     HistoryRepo,
+    MemoriesRepo,
     RoutinesRepo,
     SettingsRepo,
     SitesRepo,
@@ -241,11 +242,16 @@ def _session_turn(method):
         if getattr(self._turn, "inside", False):
             return method(self, *args, **kwargs)
         self._turn.inside = True
+        self._turn.generation = self._generation
         self._turn.session = self._session
         self._turn.private = self._session is not None and self._private_session
         try:
             self._turn.visual = False
             result = method(self, *args, **kwargs)
+            if self._turn.generation != self._generation:
+                self.task_runner.cancel()
+                self.cancel_pending()
+                return self._stopped()
             if result.status != "silence":
                 if not self._turn.visual:
                     self._vision.clear()
@@ -340,7 +346,10 @@ class PandaOrchestrator:
         self.on_show_text_window: Callable[[str, str], None] | None = None
         self.on_request_user_input: Callable[[str, str], str | None] | None = None
         self.uia_observer: Callable[[], Any] | None = None
+        from panda.core.ui_workflow import UIWorkflow
         self.task_runner = TaskRunner()
+        self._generation = 0
+        self.ui_workflow = UIWorkflow(self)
         self.vision_capture: Callable | None = None
         self._vision = VisionSession()
         self._recent_reply = None
@@ -370,7 +379,18 @@ class PandaOrchestrator:
         self._last_activity = time.monotonic()
         self._session = threading.Event()
 
+    def emergency_stop(self) -> None:
+        self._generation += 1
+        self.task_runner.emergency_stop()
+        self._capture_cancel.set()
+        self.interrupt_speech()
+        self.stop_conversation()
+        self.cancel_pending()
+        self._set_state(AssistantState.IDLE)
+
     def stop_conversation(self) -> None:
+        self.task_runner.cancel()
+        self.ui_workflow.stop()
         self.cancel_writing()
         self.cancel_vision()
         self._dictation_target = None
@@ -417,7 +437,8 @@ class PandaOrchestrator:
 
     def _cancelled(self) -> bool:
         session = getattr(self._turn, "session", None)
-        return session is not None and session.is_set()
+        return ((session is not None and session.is_set()) or
+                (getattr(self._turn, "inside", False) and self._turn.generation != self._generation))
 
     def _stopped(self) -> PipelineResult:
         self._set_state(AssistantState.IDLE)
@@ -556,6 +577,15 @@ class PandaOrchestrator:
             else:
                 available_routines.append(routine.name)
 
+        memories_summary: list[str] = []
+        try:
+            mem_repo = MemoriesRepo(self.db)
+            for m in mem_repo.list_all(limit=12):
+                prefix = f"[{m.category}] " + (f"{m.title}: " if m.title else "")
+                memories_summary.append(prefix + m.content[:140])
+        except Exception:
+            memories_summary = []
+
         use_context = not getattr(self._turn, "question", False) or self.config.followup_context
         local = isinstance(self.interpreter, OllamaInterpreter) and self.interpreter.is_local()
         return InterpretationContext(
@@ -568,6 +598,7 @@ class PandaOrchestrator:
             available_apps=available_apps,
             available_sites=available_sites,
             available_routines=available_routines,
+            memories=memories_summary if local and not getattr(self._turn, "private", False) else [],
             recent_entities=self.context_window.get_entities() if use_context else {},
             clarification_history=list(clarification_history or []),
         )
@@ -627,7 +658,7 @@ class PandaOrchestrator:
                 return self._stopped()
             if hasattr(self.audio_capture, "cancel_event"):
                 self.audio_capture.cancel_event = followup if followup is not None else (
-                    self._capture_cancel if self._turn.session else None
+                    self._capture_cancel
                 )
             if hasattr(self.audio_capture, "on_speech_start"):
                 if is_followup_window:
@@ -875,12 +906,14 @@ class PandaOrchestrator:
         # Camada 1 — Despedida instantânea (0 ms, correspondência exata, sem chamar Ollama)
         if (
             self.config.farewell_ends_session
-            and self.confirmation_gate.get_active() is None
             and is_exact_farewell(cleaned)
         ):
             if self.conversation_active:
                 self.stop_conversation()
                 return self._stopped()
+            self.task_runner.cancel()
+            self.ui_workflow.stop()
+            self.cancel_pending()
             msg = "Tá bom, qualquer coisa me chama!"
             self._set_state(AssistantState.RESPONDING)
             self._speak_safely(msg, speak=speak)
@@ -910,7 +943,7 @@ class PandaOrchestrator:
                     cleaned,
                     re.IGNORECASE,
                 )
-                if swap:
+                if swap and not self.task_runner.active_task.shared_data.get("ui_workflow"):
                     new_app = swap.group(1).strip()
                     self.task_runner.update_target(new_app)
                     self.task_runner.uia_observer = self.uia_observer
@@ -932,6 +965,8 @@ class PandaOrchestrator:
                 # Nunca vazar para o Ollama enquanto a tarefa estiver pausada aguardando confirmação.
                 active_plan = self.task_runner.active_task
                 reminder = "Ainda estou aguardando sua confirmação para inserir. Diga 'sim' para inserir ou 'cancelar'."
+                if active_plan.shared_data.get("ui_workflow"):
+                    reminder = active_plan.pause_reason or "Continuar a tarefa?"
                 self._set_state(AssistantState.AWAITING_CONFIRMATION)
                 self._speak_safely(reminder, speak=speak)
                 return PipelineResult(
@@ -939,9 +974,9 @@ class PandaOrchestrator:
                     status="awaiting_confirmation",
                     transcript=transcript,
                     message=reminder,
-                    confirmation_token=f"task:{active_plan.task_id}",
+                    confirmation_token=f"task:{active_plan.confirmation_id}",
                     confirmation_prompt=active_plan.pause_reason or reminder,
-                    confirmation_label="Inserir",
+                    confirmation_label="Confirmar" if active_plan and active_plan.shared_data.get("ui_workflow") else "Inserir",
                     verification=verification.VerificationStatus.WAITING.value,
                 )
 
@@ -1014,7 +1049,21 @@ class PandaOrchestrator:
                 )
 
         command = re.sub(r"^(?:(?:ei|ok)\s+)?panda[,\s]+", "", cleaned, flags=re.I)
+        if self._cancelled():
+            return self._stopped()
         if self._pending_clarification is None:
+            try:
+                outcome = self.ui_workflow.route(command)
+            except ValueError as exc:
+                outcome = str(exc) if type(exc) is ValueError else "Parâmetros inválidos. Reformule o pedido."
+            except Exception:
+                outcome = "Não consegui preparar a automação. Confira a janela e o modelo local."
+            if self._cancelled():
+                return self._stopped()
+            if isinstance(outcome, TaskRunResult):
+                return self._task_run_to_result(outcome, transcript, speak)
+            if isinstance(outcome, str):
+                return self._research_reply(outcome, speak, transcript=transcript)
             if (mode in {"leia tudo", "le tudo", "leia a resposta toda", "leia a resposta completa"}
                     and self._recent_reply and self._recent_reply[0] > time.monotonic()):
                 _, message, links = self._recent_reply
@@ -1676,7 +1725,7 @@ class PandaOrchestrator:
     ) -> PipelineResult:
         if task_res.task_status == TaskStatus.PAUSED:
             active_plan = self.task_runner.active_task
-            token = f"task:{active_plan.task_id}" if active_plan is not None else None
+            token = f"task:{active_plan.confirmation_id}" if active_plan is not None else None
             target_app = str(task_res.shared_data.get("target_app") or "editor")
             if active_plan is not None and (
                 0 <= active_plan.current_index < len(active_plan.steps)
@@ -1694,7 +1743,7 @@ class PandaOrchestrator:
                 message=task_res.message,
                 confirmation_token=token,
                 confirmation_prompt=task_res.pause_reason or task_res.message,
-                confirmation_label="Inserir",
+                confirmation_label="Confirmar" if active_plan and active_plan.shared_data.get("ui_workflow") else "Inserir",
                 verification=task_res.verification.value,
             )
         status = "cancelled" if task_res.task_status == TaskStatus.CANCELLED else "reply"
@@ -1753,6 +1802,8 @@ class PandaOrchestrator:
                     pause=True,
                     pause_reason=str(exc),
                 )
+        if self._cancelled() or self.task_runner.active_task is not plan:
+            return StepResult(verification.VerificationStatus.FAILED, failed=True, message="Inserção cancelada.")
         try:
             verified = writing_input.insert(target, draft, original="")
         except RuntimeError as exc:
@@ -2049,7 +2100,7 @@ class PandaOrchestrator:
         """Approve or reject a pending confirmation identified by `token`."""
         if token.startswith("task:"):
             active_plan = self.task_runner.active_task
-            expected_token = f"task:{active_plan.task_id}" if active_plan is not None else None
+            expected_token = f"task:{active_plan.confirmation_id}" if active_plan is not None else None
             if active_plan is None or active_plan.status != TaskStatus.PAUSED or token != expected_token:
                 msg = "Não há tarefa pausada correspondente a esta confirmação."
                 self._set_state(AssistantState.IDLE)
@@ -2307,6 +2358,13 @@ class PandaOrchestrator:
         queue: deque[tuple[ActionSpec, BaseModel, ToolCall]] = deque()
         for call in calls:
             spec, validated_args = self.registry.validate_call(call.name, call.arguments)
+            if spec.name in {"remember_info", "recall_memories", "forget_memory"} and (
+                getattr(self._turn, "private", False) or not isinstance(self.interpreter, OllamaInterpreter)
+                or not self.interpreter.is_local()
+            ):
+                raise ActionValidationError("Memórias exigem um modelo local e uma conversa não temporária.")
+            if spec.category == "ui_universal":
+                raise ActionValidationError("Use 'automatize' na janela ativa para validar o destino.")
             if (spec.category == "inspection" and isinstance(self.interpreter, OllamaInterpreter)
                     and not self.interpreter.is_local()):
                 raise ActionValidationError("As consultas ao computador exigem um modelo local.")

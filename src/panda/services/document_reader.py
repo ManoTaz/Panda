@@ -198,12 +198,26 @@ def _extract_markdown_or_text(path: Path) -> list[DocumentSection]:
     return sections
 
 
+MAX_DOCX_XML_BYTES = 25 * 1024 * 1024
+
+
 def _extract_docx(path: Path) -> list[DocumentSection]:
     try:
         with zipfile.ZipFile(path, "r") as zf:
-            if "word/document.xml" not in zf.namelist():
-                raise ValueError("Arquivo .docx inválido (sem word/document.xml).")
-            xml_bytes = zf.read("word/document.xml")
+            try:
+                info = zf.getinfo("word/document.xml")
+            except KeyError as exc:
+                raise ValueError("Arquivo .docx inválido (sem word/document.xml).") from exc
+            if info.file_size > MAX_DOCX_XML_BYTES:
+                raise ValueError(
+                    "document_too_large: Conteúdo XML do .docx excede o limite de 25 MB."
+                )
+            with zf.open(info, "r") as stream:
+                xml_bytes = stream.read(MAX_DOCX_XML_BYTES + 1)
+            if len(xml_bytes) > MAX_DOCX_XML_BYTES:
+                raise ValueError(
+                    "document_too_large: Conteúdo XML do .docx excede o limite de 25 MB."
+                )
     except zipfile.BadZipFile as exc:
         raise ValueError(f"Arquivo .docx corrompido: {exc}") from exc
 

@@ -72,6 +72,14 @@ BLOCKED_OPEN_EXTENSIONS: frozenset[str] = frozenset(
         ".scr",
         ".hta",
         ".lnk",
+        ".py",
+        ".pyw",
+        ".reg",
+        ".url",
+        ".chm",
+        ".appref-ms",
+        ".psm1",
+        ".psd1",
     }
 )
 

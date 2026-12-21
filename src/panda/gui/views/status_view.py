@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QInputDialog,
     QMenu,
     QPushButton,
     QTextBrowser,
@@ -19,6 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from panda.core.orchestrator import AssistantState, PipelineResult
+from panda.gui.task_progress import TaskProgressWidget
 
 STATE_LABELS_PTBR: dict[str, tuple[str, str]] = {
     AssistantState.IDLE.value: ("Pronto", "#2ea043"),
@@ -44,6 +46,7 @@ class StatusView(QWidget):
     clarification_replied = Signal(str)
     silent_mode_toggled = Signal(bool)
     wake_word_toggled = Signal(bool)
+    emergency_stop_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -132,11 +135,28 @@ class StatusView(QWidget):
             )
         self.vision_button.setMenu(menu)
         conversation_row.addWidget(self.vision_button)
+        self.procedures_button = QPushButton("Procedimentos")
+        procedures = QMenu(self.procedures_button)
+        procedures.addAction("Iniciar demonstração…").triggered.connect(self._new_demo)
+        procedures.addAction("Terminar e revisar").triggered.connect(
+            lambda: self.text_submitted.emit("terminar demonstração"))
+        procedures.addAction("Descartar gravação").triggered.connect(
+            lambda: self.text_submitted.emit("cancelar demonstração"))
+        procedures.addSeparator()
+        procedures.addAction("Listar procedimentos").triggered.connect(
+            lambda: self.text_submitted.emit("listar procedimentos"))
+        self.procedures_button.setMenu(procedures)
+        conversation_row.addWidget(self.procedures_button)
         conversation_row.addWidget(self.interrupt_button)
         conversation_row.addWidget(self.conversation_label, 1)
         input_layout.addLayout(conversation_row)
 
         root.addWidget(input_card)
+
+        # Painel compacto de progresso de tarefas multi-etapas (oculto quando ocioso)
+        self.task_progress = TaskProgressWidget()
+        self.task_progress.emergency_stop_requested.connect(self.emergency_stop_requested.emit)
+        root.addWidget(self.task_progress)
 
         # Cartão de Confirmação
         self.confirmation_card = QFrame()
@@ -239,6 +259,11 @@ class StatusView(QWidget):
 
         root.addWidget(output_card, 1)
 
+    def _new_demo(self):
+        name, ok = QInputDialog.getText(self, "Demonstração", "Nome do procedimento")
+        if ok and name.strip():
+            self.text_submitted.emit("iniciar demonstração " + name.strip()[:120])
+
     def _on_send_clicked(self) -> None:
         text = self.command_input.text().strip()
         if not text:
@@ -284,6 +309,7 @@ class StatusView(QWidget):
         self._busy = bool(busy)
         self.listen_button.setEnabled(not busy)
         self.vision_button.setEnabled(not busy)
+        self.procedures_button.setEnabled(not busy)
         self.send_button.setEnabled(not busy)
         self.command_input.setEnabled(not busy)
         self.confirm_button.setEnabled(not busy)

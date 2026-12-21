@@ -142,13 +142,16 @@ def test_main_window_has_all_7_views_and_navigation(
         confirmation_gate=confirmation_gate,
     )
     try:
-        assert window.nav_list.count() == 7
-        assert window.stack.count() == 7
+        from panda.gui.views.knowledge_view import KnowledgeView
+
+        assert window.nav_list.count() == 8
+        assert window.stack.count() == 8
         expected_types = [
             StatusView,
             AppsView,
             SitesView,
             RoutinesView,
+            KnowledgeView,
             HistoryView,
             VoiceAISettingsView,
             PreferencesView,

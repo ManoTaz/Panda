@@ -108,7 +108,11 @@ class SpotifyOAuthClient:
             raise SpotifyOAuthError("Informe o Client ID do Spotify antes de conectar.")
 
         parsed = urlsplit(self.redirect_uri)
-        host = parsed.hostname or "127.0.0.1"
+        host = (parsed.hostname or "127.0.0.1").strip()
+        if host not in {"127.0.0.1", "localhost", "::1"}:
+            raise ValueError(
+                f"redirect_uri do Spotify deve usar host loopback (127.0.0.1, localhost ou ::1); recebido '{host}'."
+            )
         port = parsed.port or 8888
         expected_path = parsed.path or "/callback"
 
@@ -219,47 +223,48 @@ class SpotifyOAuthClient:
         return True
 
     def get_valid_access_token(self) -> str:
-        tokens = self._load_tokens()
-        if not self.client_id or tokens.get("client_id") != self.client_id:
-            raise SpotifyOAuthError("Spotify não está conectado. Conecte na aba Preferências.")
+        with self._lock:
+            tokens = self._load_tokens()
+            if not self.client_id or tokens.get("client_id") != self.client_id:
+                raise SpotifyOAuthError("Spotify não está conectado. Conecte na aba Preferências.")
 
-        access_token = str(tokens.get("access_token") or "")
-        expires_at = float(tokens.get("expires_at") or 0.0)
-        if access_token and expires_at > time.time() + 30.0:
-            return access_token
+            access_token = str(tokens.get("access_token") or "")
+            expires_at = float(tokens.get("expires_at") or 0.0)
+            if access_token and expires_at > time.time() + 30.0:
+                return access_token
 
-        refresh_token = str(tokens.get("refresh_token") or "")
-        if not refresh_token:
-            raise SpotifyOAuthError("Sessão do Spotify expirada. Reconecte na aba Preferências.")
+            refresh_token = str(tokens.get("refresh_token") or "")
+            if not refresh_token:
+                raise SpotifyOAuthError("Sessão do Spotify expirada. Reconecte na aba Preferências.")
 
-        with self._build_client() as client:
-            resp = client.post(
-                SPOTIFY_TOKEN_URL,
-                data={
+            with self._build_client() as client:
+                resp = client.post(
+                    SPOTIFY_TOKEN_URL,
+                    data={
+                        "client_id": self.client_id or str(tokens.get("client_id") or ""),
+                        "grant_type": "refresh_token",
+                        "refresh_token": refresh_token,
+                    },
+                )
+            if resp.status_code >= 400:
+                raise SpotifyOAuthError(
+                    f"Falha ao renovar token do Spotify (HTTP {resp.status_code}). Reconecte em Preferências."
+                )
+
+            payload = resp.json()
+            new_access = str(payload["access_token"])
+            new_refresh = str(payload.get("refresh_token") or refresh_token)
+            expires_in = float(payload.get("expires_in", 3600))
+            self._save_tokens(
+                {
                     "client_id": self.client_id or str(tokens.get("client_id") or ""),
-                    "grant_type": "refresh_token",
-                    "refresh_token": refresh_token,
-                },
+                    "access_token": new_access,
+                    "scope": payload.get("scope", tokens.get("scope", "")),
+                    "refresh_token": new_refresh,
+                    "expires_at": time.time() + expires_in,
+                }
             )
-        if resp.status_code >= 400:
-            raise SpotifyOAuthError(
-                f"Falha ao renovar token do Spotify (HTTP {resp.status_code}). Reconecte em Preferências."
-            )
-
-        payload = resp.json()
-        new_access = str(payload["access_token"])
-        new_refresh = str(payload.get("refresh_token") or refresh_token)
-        expires_in = float(payload.get("expires_in", 3600))
-        self._save_tokens(
-            {
-                "client_id": self.client_id or str(tokens.get("client_id") or ""),
-                "access_token": new_access,
-                "scope": payload.get("scope", tokens.get("scope", "")),
-                "refresh_token": new_refresh,
-                "expires_at": time.time() + expires_in,
-            }
-        )
-        return new_access
+            return new_access
 
     def has_playlist_access(self) -> bool:
         return PLAYLIST_SCOPES.issubset(str(self._load_tokens().get("scope", "")).split())

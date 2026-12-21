@@ -66,12 +66,24 @@ _DOMAINS = (
         "show_text_window",
     ),
     _domain(
+        r"lembra|lembrar|memoriz\w*|esquec\w*|memoria|minhas preferencias|guarda que|salva que",
+        "remember_info recall_memories forget_memory",
+    ),
+    _domain(
         r"receita|anotei|salvei|meus arquivos|base de conhecimento|documento|nota",
         "search_knowledge_base",
     ),
     _domain(
         r"pdf|word|docx|markdown|documento|arquivo|pagina|comparar|versao|trecho",
         "read_document search_in_document compare_documents",
+    ),
+    _domain(
+        r"bota[oa]s?|checkbox|caixa de selecao|aba|abas|campo|campos|elemento|elementos|"
+        r"interface|clic(?:a|ar|que)|marcar|desmarcar|rolar|scroll|inspecion\w* janela|"
+        r"localiz\w* texto|aguard\w* elemento|verific\w* interface",
+        "inspect_window find_element get_focused_element get_element_state locate_text "
+        "click_element toggle_checkbox select_tab set_text_field scroll_ui "
+        "wait_for_element verify_ui_result",
     ),
     _domain(r"rotinas?", "run_routine list_routines"),
     _domain(r"prints?|screenshot\w*|captur\w*|foto da tela", "take_screenshot"),

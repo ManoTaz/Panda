@@ -52,6 +52,8 @@ OVERRIDABLE_SETTING_KEYS: tuple[str, ...] = (
     "audio_silence_timeout_s",
     "global_hotkey",
     "mute_hotkey",
+    "emergency_stop_hotkey",
+    "autonomy_level",
     "wake_word_enabled",
     "wake_words",
     "wake_word_whisper_model",
@@ -114,6 +116,8 @@ class PandaConfig(BaseModel):
 
     global_hotkey: str = "Ctrl+Alt+Space"
     mute_hotkey: str = "Ctrl+Alt+M"
+    emergency_stop_hotkey: str = "Ctrl+Alt+Escape"
+    autonomy_level: Literal[0, 1, 2, 3] = 2
     wake_word_enabled: bool = False
     wake_words: str = "panda, ei panda, ok panda"
     wake_word_whisper_model: str = "small"

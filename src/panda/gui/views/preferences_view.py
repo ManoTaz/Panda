@@ -46,6 +46,7 @@ class _SpotifyAuthThread(QThread):
 
 
 class PreferencesView(QWidget):
+    emergency_changed = Signal(str)
     """Preferências padrão utilizadas pelo contexto da IA e ações determinísticas."""
 
     def __init__(
@@ -118,6 +119,18 @@ class PreferencesView(QWidget):
         self.proactivity_combo = QComboBox()
         self.proactivity_combo.addItems(["discreta", "equilibrada", "proativa"])
         form.addRow("Nível de proatividade:", self.proactivity_combo)
+
+        # Etapa 2.9: Supervisão, níveis de autonomia e atalho de emergência
+        self.autonomy_level_combo = QComboBox()
+        self.autonomy_level_combo.addItem("0 — Observadora (só leitura)", 0)
+        self.autonomy_level_combo.addItem("1 — Assistida (confirma cada alteração)", 1)
+        self.autonomy_level_combo.addItem("2 — Supervisionada (padrão)", 2)
+        self.autonomy_level_combo.addItem("3 — Autônoma (escopo pré-autorizado)", 3)
+        form.addRow("Nível de autonomia:", self.autonomy_level_combo)
+
+        self.emergency_hotkey_input = QLineEdit()
+        self.emergency_hotkey_input.setPlaceholderText("Ctrl+Alt+Escape")
+        form.addRow("Atalho de emergência:", self.emergency_hotkey_input)
 
         self.advanced_toggle_button = QPushButton("Opções avançadas de continuidade ▸")
         self.advanced_toggle_button.setCheckable(True)
@@ -288,6 +301,10 @@ class PreferencesView(QWidget):
         proact_idx = self.proactivity_combo.findText(str(cfg.proactivity_level))
         if proact_idx >= 0:
             self.proactivity_combo.setCurrentIndex(proact_idx)
+        auto_idx = self.autonomy_level_combo.findData(int(getattr(cfg, "autonomy_level", 2)))
+        if auto_idx >= 0:
+            self.autonomy_level_combo.setCurrentIndex(auto_idx)
+        self.emergency_hotkey_input.setText(str(getattr(cfg, "emergency_stop_hotkey", "Ctrl+Alt+Escape")))
         self.followup_question_timeout_spin.setValue(float(cfg.followup_question_timeout_s))
         self.farewell_ends_session_checkbox.setChecked(bool(cfg.farewell_ends_session))
         self.followup_countdown_ring_checkbox.setChecked(bool(cfg.followup_countdown_ring))
@@ -379,6 +396,8 @@ class PreferencesView(QWidget):
                 "followup_timeout_s": float(self.followup_timeout_spin.value()),
                 "followup_question_timeout_s": float(self.followup_question_timeout_spin.value()),
                 "proactivity_level": self.proactivity_combo.currentText() or "equilibrada",
+                "autonomy_level": int(self.autonomy_level_combo.currentData() if self.autonomy_level_combo.currentData() is not None else 2),
+                "emergency_stop_hotkey": self.emergency_hotkey_input.text().strip() or "Ctrl+Alt+Escape",
                 "farewell_ends_session": self.farewell_ends_session_checkbox.isChecked(),
                 "followup_countdown_ring": self.followup_countdown_ring_checkbox.isChecked(),
                 "interrupt_by_hotkey": self.interrupt_by_hotkey_checkbox.isChecked(),
@@ -388,6 +407,7 @@ class PreferencesView(QWidget):
             }
         )
         self._orchestrator.reload_settings()
+        self.emergency_changed.emit(self._orchestrator.config.emergency_stop_hotkey)
         deps = getattr(self._orchestrator, "action_deps", None)
         svc = getattr(deps, "spotify_service", None) if deps is not None else None
         oauth = getattr(svc, "_oauth_client", None) if svc is not None else None

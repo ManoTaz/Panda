@@ -211,7 +211,11 @@ def register_apps_actions(
                 launch_args = list(discovered.launch_args)
             else:
                 which_hit = shutil.which(query) or shutil.which(f"{query}.exe")
-                if which_hit:
+                if (
+                    which_hit
+                    and Path(which_hit).suffix.lower() in {".exe", ".lnk"}
+                    and not is_blocked_shell_interpreter(which_hit)
+                ):
                     resolved_name = Path(which_hit).stem
                     exe_path_str = which_hit
 
@@ -230,9 +234,17 @@ def register_apps_actions(
             )
 
         target_path = Path(os.path.expandvars(exe_path_str)).expanduser()
-        if not target_path.exists():
+        try:
+            target_exists = target_path.exists()
+        except OSError:
+            target_exists = False
+        if not target_exists:
             which_fallback = shutil.which(exe_path_str)
-            if which_fallback and not is_blocked_shell_interpreter(which_fallback):
+            if (
+                which_fallback
+                and Path(which_fallback).suffix.lower() in {".exe", ".lnk"}
+                and not is_blocked_shell_interpreter(which_fallback)
+            ):
                 target_path = Path(which_fallback)
             else:
                 return ActionResult(

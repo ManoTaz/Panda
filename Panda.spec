@@ -1,20 +1,23 @@
 # -*- mode: python ; coding: utf-8 -*-
+from PyInstaller.utils.hooks import collect_data_files
 from PyInstaller.utils.hooks import collect_dynamic_libs
 from PyInstaller.utils.hooks import collect_submodules
-from PyInstaller.utils.hooks import collect_all, copy_metadata
+from PyInstaller.utils.hooks import collect_all
+from PyInstaller.utils.hooks import copy_metadata
 
-datas = copy_metadata('kokoro-onnx')
-datas += copy_metadata('trafilatura', recursive=True)
-for package in ('trafilatura', 'courlan', 'htmldate'):
-    from PyInstaller.utils.hooks import collect_data_files
-    datas += collect_data_files(package)
+datas = []
 binaries = []
-hiddenimports = ['win32com.client', 'win32api', 'win32gui', 'win32con', 'win32process', 'pywintypes']
-hiddenimports += collect_submodules('panda')
-hiddenimports += ['win32ui', 'win32clipboard']
-hiddenimports += collect_submodules('ctranslate2')
+hiddenimports = ['win32com.client', 'win32api', 'win32gui', 'win32ui', 'win32clipboard', 'win32con', 'win32process', 'pywintypes']
+datas += collect_data_files('trafilatura')
+datas += collect_data_files('courlan')
+datas += collect_data_files('htmldate')
+datas += copy_metadata('kokoro-onnx')
+datas += copy_metadata('trafilatura', recursive=True)
 binaries += collect_dynamic_libs('ctranslate2')
 binaries += collect_dynamic_libs('nvidia.cublas')
+hiddenimports += ['comtypes.gen.UIAutomationClient']
+hiddenimports += collect_submodules('panda')
+hiddenimports += collect_submodules('ctranslate2')
 tmp_ret = collect_all('faster_whisper')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('kokoro_onnx')
@@ -30,7 +33,7 @@ datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 
 
 a = Analysis(
-    ['src\\panda\\gui_launcher.py'],
+    ['src/panda/gui_launcher.py'],
     pathex=['src'],
     binaries=binaries,
     datas=datas,
@@ -68,5 +71,5 @@ coll = COLLECT(
     strip=False,
     upx=True,
     upx_exclude=[],
-    name='Panda',
+    name='Panda-Fase2Universal' if 'fase2-universal' in __import__('sys').argv else 'Panda',
 )

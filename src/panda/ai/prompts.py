@@ -102,6 +102,8 @@ def build_system_prompt(ctx: InterpretationContext) -> str:
             lines.append(f"Sites: {sites_summary}")
         if ctx.available_routines and "run_routine" in tools:
             lines.append(f"Rotinas: {routines_summary}")
+        if ctx.memories:
+            lines.append("Memórias do usuário: " + "; ".join(ctx.memories[:12]))
         if ctx.conversation_active:
             lines.append("Continue a conversa sem repetir ações. Consulte de novo para dados atuais.")
         if profile:
@@ -148,6 +150,12 @@ def build_system_prompt(ctx: InterpretationContext) -> str:
         f"- Sites favoritos: {sites_summary}",
         f"- Rotinas habilitadas: {routines_summary}",
     ]
+
+    if ctx.memories:
+        lines.append("")
+        lines.append("MEMÓRIAS SALVAS PELO USUÁRIO (preferências e projetos):")
+        for mem in ctx.memories[:12]:
+            lines.append(f"- {mem}")
 
     if ctx.conversation_active:
         lines.append(

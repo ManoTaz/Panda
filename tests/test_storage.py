@@ -30,11 +30,11 @@ def test_migrations_are_idempotent_and_create_expected_tables(panda_config: Pand
 
         db.initialize()
         first_applied = db.applied_migrations()
-        assert first_applied == [1]
+        assert first_applied == [1, 2]
 
         # Re-running initialize() must not fail or duplicate migration rows
         db.initialize()
-        assert db.applied_migrations() == [1]
+        assert db.applied_migrations() == [1, 2]
 
         with db.transaction() as conn:
             tables = {
@@ -48,6 +48,7 @@ def test_migrations_are_idempotent_and_create_expected_tables(panda_config: Pand
 
         assert {
             "schema_migrations",
+            "long_term_memories",
             "settings",
             "registered_apps",
             "favorite_sites",
@@ -56,6 +57,42 @@ def test_migrations_are_idempotent_and_create_expected_tables(panda_config: Pand
         }.issubset(tables)
         assert str(journal_mode).lower() == "wal"
         assert int(fk_enabled) == 1
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("has_target,has_memories", [(False, False), (True, False), (True, True)])
+def test_upgrade_existing_v1(panda_config, has_target, has_memories):
+    from panda.storage.database import _migration_v1, _migration_v2
+    from panda.storage.models import MemoryEntry
+    from panda.storage.repositories import MemoriesRepo
+
+    db = DatabaseManager(panda_config.db_path)
+    try:
+        with db.transaction() as conn:
+            _migration_v1(conn)
+            conn.execute("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT)")
+            conn.execute("INSERT INTO schema_migrations VALUES (1, CURRENT_TIMESTAMP)")
+            conn.execute("""INSERT INTO routines(name, normalized_name, steps_json, created_at, updated_at)
+                            VALUES ('Teste', 'teste', '[]', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)""")
+            if has_target:
+                conn.execute("ALTER TABLE routines ADD COLUMN target_app TEXT")
+                conn.execute("UPDATE routines SET target_app='editor'")
+            if has_memories:
+                _migration_v2(conn)
+        if has_memories:
+            MemoriesRepo(db).add(MemoryEntry(content="Preservar", category="fato", title="Teste"))
+        SettingsRepo(db).set("wake_word_enabled", True)
+        db.close()
+        db.initialize()
+        db.initialize()
+        assert db.applied_migrations() == [1, 2]
+        assert SettingsRepo(db).get("wake_word_enabled") is True
+        assert [m.content for m in MemoriesRepo(db).list_all()] == (["Preservar"] if has_memories else [])
+        with db.transaction() as conn:
+            row = conn.execute("SELECT target_app FROM routines WHERE name='Teste'").fetchone()
+            assert row[0] == ("editor" if has_target else None)
+            assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     finally:
         db.close()
 

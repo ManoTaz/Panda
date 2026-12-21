@@ -137,6 +137,19 @@ class OllamaInterpreter(CommandInterpreter):
         except (httpx.InvalidURL, ValueError):
             return False
 
+    def plan_ui(self, prompt: str) -> str:
+        if not self.is_local():
+            raise PermissionError("Planejamento visual requer Ollama local.")
+        response = self._get_client().post(
+            f"{self.base_url}/api/chat",
+            json={"model": self.model, "format": "json", "stream": False, "think": False,
+                  "messages": [{"role": "user", "content": prompt}],
+                  "options": {"temperature": 0, "num_predict": 900}},
+            timeout=self.timeout_s, follow_redirects=False,
+        )
+        response.raise_for_status()
+        return response.json()["message"]["content"]
+
     def summarize_inspection(self, ctx: InterpretationContext, results: list[dict]) -> str | None:
         """Return display-only text. On failure the caller keeps the original report."""
         if not results or not self.is_local():

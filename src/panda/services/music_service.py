@@ -385,6 +385,14 @@ class LocalMusicService:
         )
 
 
+def _safe_is_file(path: Path) -> bool:
+    """Verifica se `path` é um arquivo sem propagar `PermissionError`/`OSError`."""
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
 class SpotifyDesktopService:
     """Launcher/URI integration for Spotify Desktop on Windows.
 
@@ -419,7 +427,7 @@ class SpotifyDesktopService:
                 registered = self._apps_repo.get_by_name_or_alias("spotify")
                 if registered is not None:
                     candidate = Path(registered.executable_path)
-                    if candidate.exists() and candidate.is_file():
+                    if _safe_is_file(candidate):
                         return candidate
             except Exception as exc:
                 logger.debug("Erro ao consultar AppsRepo para Spotify: %s", exc)
@@ -436,14 +444,14 @@ class SpotifyDesktopService:
             candidates.append(Path(localappdata) / "Spotify" / "Spotify.exe")
 
         for path in candidates:
-            if path.exists() and path.is_file():
+            if _safe_is_file(path):
                 return path
 
         for cmd_name in ("Spotify.exe", "spotify"):
             which_path = shutil.which(cmd_name)
             if which_path:
                 resolved = Path(which_path)
-                if resolved.exists():
+                if _safe_is_file(resolved):
                     return resolved
 
         return None

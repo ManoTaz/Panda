@@ -7,12 +7,15 @@ UI Automation ao retomar e respeitando políticas anti-duplicação da Fase 2.2.
 
 from __future__ import annotations
 
+import json
 import re
+import time
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable
 
+from panda.registry.autonomy import release_all_inputs
 from panda.services.ui_automation import UIWindowSnapshot
 from panda.verification import (
     VerificationOutcome,
@@ -33,6 +36,21 @@ class TaskStatus(str, Enum):
     FAILED = "failed"
 
 
+class PauseKind(str, Enum):
+    """Motivos tipados para pausa cooperativa e interação bidirecional."""
+
+    CLARIFICATION = "clarification"
+    OPTIONS = "options"
+    SELECT_FILE = "select_file"
+    SELECT_FOLDER = "select_folder"
+    SELECT_REGION = "select_region"
+    FOCUS_CURSOR = "focus_cursor"
+    CONFLICT = "conflict"
+    MANUAL_STEP = "manual_step"
+    PERMISSION = "permission"
+    CONFIRM_PREVIEW = "confirm_preview"
+
+
 @dataclass
 class TaskStep:
     """Uma etapa executável dentro de um `TaskPlan`."""
@@ -47,6 +65,28 @@ class TaskStep:
 
 
 @dataclass
+class TaskMetrics:
+    """Métricas operacionais leves de execução da tarefa."""
+
+    planning_ms: float = 0.0
+    observation_ms: float = 0.0
+    execution_ms: float = 0.0
+    verification_ms: float = 0.0
+    inference_count: int = 0
+    interventions: int = 0
+    steps_executed: int = 0
+
+
+@dataclass(frozen=True)
+class TaskLimits:
+    """Limites de segurança para execução dinâmica de tarefas."""
+
+    max_steps: int = 12
+    max_duration_s: float = 120.0
+    max_step_attempts: int = 2
+
+
+@dataclass
 class TaskPlan:
     """Plano de execução em memória (nunca persiste rascunhos sensíveis em disco)."""
 
@@ -58,6 +98,30 @@ class TaskPlan:
     shared_data: dict[str, Any] = field(default_factory=dict)
     granted_permissions: set[str] = field(default_factory=set)
     pause_reason: str | None = None
+    constraints: tuple[str, ...] = ()
+    authorized_apps: tuple[str, ...] = ()
+    scope: str = ""
+    completion_criteria: tuple[str, ...] = ()
+    pending_info: list[str] = field(default_factory=list)
+    limits: TaskLimits = field(default_factory=TaskLimits)
+    metrics: TaskMetrics = field(default_factory=TaskMetrics)
+    started_at: float | None = None
+
+    confirmation_id: str = ""
+    pause_requested: bool = False
+
+    def __post_init__(self):
+        self.confirmation_id = self.task_id
+
+    def revise_future_steps(self, new_steps: list[TaskStep]) -> bool:
+        """Atualiza apenas etapas futuras sem alterar objetivo, restrições ou permissões."""
+        if not new_steps:
+            return False
+        kept = self.steps[: self.current_index]
+        max_total = max(self.limits.max_steps, len(kept) + 1)
+        remaining_budget = max(0, max_total - len(kept))
+        self.steps = kept + list(new_steps[:remaining_budget])
+        return True
 
 
 @dataclass(frozen=True)
@@ -69,7 +133,10 @@ class StepResult:
     message: str = ""
     pause: bool = False
     pause_reason: str | None = None
+    pause_kind: PauseKind | None = None
+    pause_options: tuple[str, ...] = ()
     failed: bool = False
+    recoverable: bool = False
 
 
 @dataclass(frozen=True)
@@ -80,6 +147,8 @@ class TaskRunResult:
     message: str
     verification: VerificationStatus
     pause_reason: str | None = None
+    pause_kind: PauseKind | None = None
+    pause_options: tuple[str, ...] = ()
     shared_data: dict[str, Any] = field(default_factory=dict)
 
 
@@ -328,17 +397,26 @@ class TaskRunner:
         *,
         handlers: dict[str, StepHandler] | None = None,
         uia_observer: Callable[[], UIWindowSnapshot] | None = None,
+        replanner: Callable[[TaskPlan, str], list[TaskStep]] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        max_repeated_signatures: int = 3,
     ) -> None:
         self._handlers: dict[str, StepHandler] = dict(handlers or {})
         self.uia_observer: Callable[[], UIWindowSnapshot] | None = uia_observer
+        self.replanner: Callable[[TaskPlan, str], list[TaskStep]] | None = replanner
+        self._clock = clock
+        self.max_repeated_signatures = max(2, int(max_repeated_signatures))
         self.active_task: TaskPlan | None = None
+        self._cancelled_flag = False
 
     def register_handler(self, kind: str, handler: StepHandler) -> None:
         self._handlers[kind] = handler
 
     def start(self, plan: TaskPlan) -> TaskRunResult:
         """Inicia a execução sequencial de um `TaskPlan` em memória."""
+        self._cancelled_flag = False
         self.active_task = plan
+        plan.confirmation_id = uuid.uuid4().hex
         plan.status = TaskStatus.RUNNING
         plan.pause_reason = None
         return self._run_loop(revalidating=False)
@@ -348,8 +426,10 @@ class TaskRunner:
         *,
         approved: bool | None = None,
         user_text: str | None = None,
+        selected_option: str | None = None,
+        granted_permission: str | None = None,
     ) -> TaskRunResult:
-        """Retoma uma tarefa pausada, revalidando foco antes de qualquer escrita."""
+        """Retoma uma tarefa pausada, atualizando a mesma tarefa e revalidando foco."""
         plan = self.active_task
         if plan is None or plan.status != TaskStatus.PAUSED:
             return TaskRunResult(
@@ -358,8 +438,22 @@ class TaskRunner:
                 verification=VerificationStatus.FAILED,
             )
 
+        if approved is False:
+            return self.cancel("Inserção cancelada." if plan.steps[plan.current_index].kind == "confirm_preview" else "Tarefa cancelada.")
+        plan.confirmation_id = uuid.uuid4().hex
+        plan.pending_info.clear()
+        if plan.pause_requested:
+            plan.pause_requested = False
+            approved = None
         if user_text:
             plan.shared_data["last_user_note"] = user_text
+            plan.shared_data["user_choice"] = user_text
+            plan.pending_info.clear()
+        if selected_option:
+            plan.shared_data["user_choice"] = selected_option
+            plan.pending_info.clear()
+        if granted_permission and approved is not False:
+            plan.granted_permissions.add(granted_permission)
 
         current_step = (
             plan.steps[plan.current_index]
@@ -368,8 +462,6 @@ class TaskRunner:
         )
 
         if current_step is not None and current_step.kind == "confirm_preview":
-            if approved is False:
-                return self.cancel("Inserção cancelada antes da escrita. Nenhum texto foi inserido.")
             if approved is True:
                 current_step.status = VerificationStatus.VERIFIED
                 current_step.pause_reason = None
@@ -378,10 +470,29 @@ class TaskRunner:
                 plan.current_index += 1
         elif approved is True and current_step is not None:
             plan.granted_permissions.add(f"step:{current_step.step_id}")
+            if current_step.status == VerificationStatus.WAITING and (user_text or selected_option):
+                plan.current_index += 1
 
+        self._cancelled_flag = False
         plan.status = TaskStatus.RUNNING
         plan.pause_reason = None
         return self._run_loop(revalidating=True)
+
+    def emergency_stop(
+        self,
+        reason: str = "Parada de emergência acionada.",
+        *,
+        release_inputs_fn: Callable[[], list[str]] | None = None,
+    ) -> TaskRunResult:
+        """Interrompe imediatamente qualquer tarefa e libera teclas/botões pressionados."""
+        self._cancelled_flag = True
+        releaser = release_inputs_fn or release_all_inputs
+        released = releaser()
+        plan = self.active_task
+        if plan is not None:
+            plan.shared_data["emergency_stopped"] = True
+            plan.shared_data["released_inputs"] = released
+        return self.cancel(reason)
 
     def update_target(self, new_target_app: str) -> TaskPlan | None:
         """Corrige o aplicativo de destino durante uma pausa e limpa o `hwnd` antigo."""
@@ -431,8 +542,35 @@ class TaskRunner:
         last_message = ""
         last_verification = VerificationStatus.VERIFIED
         inserted_ids: set[str] = plan.shared_data.setdefault("_inserted_step_ids", set())
+        if plan.started_at is None:
+            plan.started_at = self._clock()
 
         while plan.current_index < len(plan.steps):
+            if self.active_task is not plan or self._cancelled_flag:
+                return TaskRunResult(TaskStatus.CANCELLED, "Tarefa interrompida.", VerificationStatus.WAITING)
+            if plan.pause_requested:
+                plan.status = TaskStatus.PAUSED
+                plan.pause_reason = "Tarefa pausada. Posso continuar?"
+                return TaskRunResult(TaskStatus.PAUSED, plan.pause_reason, VerificationStatus.WAITING,
+                                     pause_reason=plan.pause_reason, shared_data=dict(plan.shared_data))
+            if plan.metrics.steps_executed >= plan.limits.max_steps:
+                plan.status = TaskStatus.FAILED
+                self.active_task = None
+                return TaskRunResult(
+                    task_status=TaskStatus.FAILED,
+                    message=f"Limite de etapas atingido ({plan.limits.max_steps}). Tarefa interrompida.",
+                    verification=VerificationStatus.FAILED,
+                    shared_data=dict(plan.shared_data),
+                )
+            if (self._clock() - plan.started_at) > plan.limits.max_duration_s:
+                plan.status = TaskStatus.FAILED
+                self.active_task = None
+                return TaskRunResult(
+                    task_status=TaskStatus.FAILED,
+                    message=f"Tempo máximo da tarefa atingido ({plan.limits.max_duration_s:.0f}s).",
+                    verification=VerificationStatus.FAILED,
+                    shared_data=dict(plan.shared_data),
+                )
             step = plan.steps[plan.current_index]
 
             # Guarda estrita anti-duplicação: nunca reexecuta a mesma etapa insert_text.
@@ -464,9 +602,33 @@ class TaskRunner:
                         message=ready.message,
                         verification=ready.status,
                         pause_reason=ready.message,
+                        pause_kind=PauseKind.FOCUS_CURSOR,
                         shared_data=dict(plan.shared_data),
                     )
             revalidating = False
+
+            # Detecção de ciclo: impede repetir indefinidamente a mesma ação/argumentos.
+            sig = self._step_signature(step)
+            recent_sigs: list[str] = plan.shared_data.setdefault("_recent_signatures", [])
+            recent_sigs.append(sig)
+            if len(recent_sigs) > 12:
+                del recent_sigs[:-12]
+            if recent_sigs.count(sig) >= self.max_repeated_signatures:
+                plan.status = TaskStatus.PAUSED
+                plan.metrics.interventions += 1
+                msg = (
+                    f"Detectei repetição sem progresso na etapa '{step.description}'. "
+                    "Como prefere continuar?"
+                )
+                plan.pause_reason = msg
+                return TaskRunResult(
+                    task_status=TaskStatus.PAUSED,
+                    message=msg,
+                    verification=VerificationStatus.WAITING,
+                    pause_reason=msg,
+                    pause_kind=PauseKind.CLARIFICATION,
+                    shared_data=dict(plan.shared_data),
+                )
 
             handler = self._handlers.get(step.kind)
             if handler is None:
@@ -481,9 +643,11 @@ class TaskRunner:
                     shared_data=dict(plan.shared_data),
                 )
 
+            step_started = self._clock()
             try:
                 result = handler(plan, step)
             except Exception as exc:
+                plan.metrics.execution_ms += (self._clock() - step_started) * 1000.0
                 plan.status = TaskStatus.FAILED
                 step.status = VerificationStatus.FAILED
                 msg = f"Falha na etapa '{step.description}': {exc}"
@@ -494,7 +658,11 @@ class TaskRunner:
                     verification=VerificationStatus.FAILED,
                     shared_data=dict(plan.shared_data),
                 )
+            plan.metrics.execution_ms += (self._clock() - step_started) * 1000.0
+            plan.metrics.steps_executed += 1
 
+            if self.active_task is not plan or self._cancelled_flag:
+                return TaskRunResult(TaskStatus.CANCELLED, "Tarefa interrompida.", VerificationStatus.WAITING)
             step.output = result.output
             step.status = result.verification
             last_verification = result.verification
@@ -502,18 +670,41 @@ class TaskRunner:
                 last_message = result.message
 
             if result.pause:
+                recent_sigs.pop()
+                plan.metrics.steps_executed -= 1
+                plan.metrics.interventions += 1
                 plan.status = TaskStatus.PAUSED
                 plan.pause_reason = result.pause_reason or result.message
                 step.pause_reason = plan.pause_reason
+                if plan.pause_reason and plan.pause_reason not in plan.pending_info:
+                    plan.pending_info.append(plan.pause_reason)
                 return TaskRunResult(
                     task_status=TaskStatus.PAUSED,
                     message=result.message or plan.pause_reason or "Tarefa pausada aguardando você.",
                     verification=result.verification,
                     pause_reason=plan.pause_reason,
+                    pause_kind=result.pause_kind or (
+                        PauseKind.CONFIRM_PREVIEW if step.kind == "confirm_preview" else PauseKind.CLARIFICATION
+                    ),
+                    pause_options=result.pause_options,
                     shared_data=dict(plan.shared_data),
                 )
 
             if result.failed:
+                # Replanejamento parcial somente para falhas recuperáveis (nunca para escrita incerta).
+                attempts: dict[str, int] = plan.shared_data.setdefault("_step_attempts", {})
+                count = attempts.get(step.step_id, 0) + 1
+                attempts[step.step_id] = count
+                if (
+                    result.recoverable
+                    and self.replanner is not None
+                    and count <= plan.limits.max_step_attempts
+                    and step.kind != "insert_text"
+                ):
+                    new_steps = self.replanner(plan, result.message or step.description)
+                    if new_steps:
+                        plan.revise_future_steps(new_steps)
+                        continue
                 plan.status = TaskStatus.FAILED
                 self.active_task = None
                 return TaskRunResult(
@@ -566,10 +757,21 @@ class TaskRunner:
             shared_data=final_shared,
         )
 
+    @staticmethod
+    def _step_signature(step: TaskStep) -> str:
+        try:
+            params_str = json.dumps(step.params, sort_keys=True, ensure_ascii=False, default=str)
+        except Exception:
+            params_str = str(step.params)
+        return f"{step.step_id}:{step.kind}:{params_str}"
+
 
 __all__ = [
+    "PauseKind",
     "StepHandler",
     "StepResult",
+    "TaskLimits",
+    "TaskMetrics",
     "TaskPlan",
     "TaskRunner",
     "TaskRunResult",

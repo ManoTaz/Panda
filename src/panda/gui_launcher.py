@@ -16,6 +16,49 @@ def _ensure_stdio() -> None:
 
 def main() -> int:
     _ensure_stdio()
+    if sys.argv[1:] == ["--migration-self-test"]:
+        import logging
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from PySide6.QtWidgets import QApplication
+        from panda.__main__ import build_orchestrator
+        from panda.gui.main_window import MainWindow
+        from panda.storage.database import DatabaseManager, _migration_v1
+        from panda.storage.repositories import MemoriesRepo
+
+        app = QApplication([])
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            old = DatabaseManager(root / "panda.db")
+            try:
+                with old.transaction() as conn:
+                    _migration_v1(conn)
+                    conn.execute("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT)")
+                    conn.execute("INSERT INTO schema_migrations VALUES (1, CURRENT_TIMESTAMP)")
+            finally:
+                old.close()
+            orch, db = build_orchestrator(data_dir=root, silent_mode=True)
+            try:
+                window = MainWindow(orch)
+                try:
+                    window.knowledge_view.refresh()
+                    return 0 if db.applied_migrations() == [1, 2] and not MemoriesRepo(db).list_all() else 17
+                finally:
+                    window.shutdown()
+            finally:
+                db.close()
+                logging.shutdown()
+    if sys.argv[1:] == ["--ui-self-test"]:
+        from panda.services.ui_automation import _com_session, _create_default_automation
+        from panda.core.ui_workflow import UIWorkflow
+        from panda.gui.task_progress import TaskProgressWidget
+        from PySide6.QtWidgets import QApplication
+        app = QApplication([])
+        widget = TaskProgressWidget()
+        widget.update_from_plan(None)
+        with _com_session():
+            client, mod = _create_default_automation()
+            return 0 if client and mod.IUIAutomationInvokePattern and UIWorkflow else 16
     if sys.argv[1:] == ["--conversation-self-test"]:
         from panda.ai.conversation import spoken, voice_request
         from panda.vision import VisionSession

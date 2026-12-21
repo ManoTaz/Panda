@@ -61,6 +61,7 @@ class PipelineWorker(QObject):
             if self._busy:
                 return False
             self._busy = True
+            self._generation = self._orchestrator._generation
         self.busy_changed.emit(True)
         return True
 
@@ -97,8 +98,11 @@ class PipelineWorker(QObject):
     @Slot(str, str, bool)
     def _on_run_text(self, text: str, source: str, speak: bool) -> None:
         try:
+            if self._generation != self._orchestrator._generation:
+                return
             result = self._orchestrator.process_text(text, source=source, speak=speak)
-            self.result_ready.emit(result)
+            if self._generation == self._orchestrator._generation:
+                self.result_ready.emit(result)
         except Exception as exc:
             logger.exception("Erro ao processar comando de texto no worker")
             self.error_occurred.emit(str(exc))
@@ -109,13 +113,16 @@ class PipelineWorker(QObject):
     @Slot(bool, bool, object)
     def _on_run_voice(self, speak: bool, conversation: bool, followup: threading.Event | None) -> None:
         try:
+            if self._generation != self._orchestrator._generation:
+                return
             if conversation and not self._orchestrator.conversation_active:
                 return
             if followup is None:
                 result = self._orchestrator.process_voice_once(speak=speak)
             else:
                 result = self._orchestrator.process_voice_once(speak=speak, followup=followup)
-            self.result_ready.emit(result)
+            if self._generation == self._orchestrator._generation:
+                self.result_ready.emit(result)
         except Exception as exc:
             logger.exception("Erro ao processar comando de voz no worker")
             self.error_occurred.emit(str(exc))
@@ -126,8 +133,11 @@ class PipelineWorker(QObject):
     @Slot(str, bool, bool)
     def _on_run_confirm(self, token: str, approved: bool, speak: bool) -> None:
         try:
+            if self._generation != self._orchestrator._generation:
+                return
             result = self._orchestrator.confirm_pending(token, approved, speak=speak)
-            self.result_ready.emit(result)
+            if self._generation == self._orchestrator._generation:
+                self.result_ready.emit(result)
         except Exception as exc:
             logger.exception("Erro ao resolver confirmação pendente no worker")
             self.error_occurred.emit(str(exc))

@@ -38,12 +38,14 @@ from panda.gui.vision import VisionCapture
 from panda.gui.views import (
     AppsView,
     HistoryView,
+    KnowledgeView,
     PreferencesView,
     RoutinesView,
     SitesView,
     StatusView,
     VoiceAISettingsView,
 )
+from panda.storage.repositories import MemoriesRepo
 from panda.gui.worker import PipelineWorker
 from panda.tts.kokoro_tts import KokoroTTSEngine
 
@@ -127,6 +129,63 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._connect_signals()
         self._sync_initial_state()
+        self.emergency_key = GlobalHotkeyManager(hotkey_id=0x5041)
+        self.emergency_key.install_filter()
+        self.emergency_key.hotkey_triggered.connect(self._emergency_stop)
+        self.preferences_view.emergency_changed.connect(self._register_emergency)
+        self._register_emergency(cfg.emergency_stop_hotkey)
+        self.status_view.emergency_stop_requested.connect(self._emergency_stop)
+        if self.floating_avatar is not None:
+            self.floating_avatar.emergency_stop_requested.connect(self._emergency_stop)
+        progress = self.status_view.task_progress
+        progress.pause_requested.connect(self._pause_task)
+        progress.resume_requested.connect(self._resume_task)
+        self.progress_timer = QTimer(self)
+        self.progress_timer.timeout.connect(self._refresh_progress)
+        self.progress_timer.start(150)
+
+    def _register_emergency(self, shortcut):
+        ok, error = self.emergency_key.re_register(shortcut)
+        if not ok:
+            self.status_view.hotkey_banner.setText(f"Parada de emergência indisponível: {error}")
+            self.status_view.hotkey_banner.show()
+
+    def _pause_task(self):
+        plan = self.orchestrator.task_runner.active_task
+        if plan and plan.status == TaskStatus.RUNNING:
+            plan.pause_requested = True
+
+    def _resume_task(self):
+        plan = self.orchestrator.task_runner.active_task
+        if plan and plan.status == TaskStatus.PAUSED and plan.pause_requested:
+            self.submit_confirmation(f"task:{plan.confirmation_id}", True)
+
+    def _refresh_progress(self):
+        plan = self.orchestrator.task_runner.active_task
+        demo = self.orchestrator.ui_workflow.demo
+        button = self.status_view.procedures_button
+        label = ("● Gravando" if demo.recorder.active else "Revisar gravação") if demo else "Procedimentos"
+        if button.text() != label:
+            button.setText(label)
+        widget = self.status_view.task_progress
+        widget.update_from_plan(plan)
+        if plan:
+            widget.pause_button.setEnabled(plan.status == TaskStatus.RUNNING and not plan.pause_requested)
+            widget.resume_button.setEnabled(plan.status == TaskStatus.PAUSED and plan.pause_requested)
+
+    def _emergency_stop(self):
+        self._next_turn.stop()
+        self._cancel_followup()
+        self._typed_turn = None
+        self._restart_voice_after_interrupt = False
+        self._followup_blocked = True
+        self.orchestrator.emergency_stop()
+        self._sync_conversation()
+        if self.floating_avatar is not None:
+            self.floating_avatar.bubble.hide()
+        self._refresh_progress()
+        self.status_view.confirmation_card.hide()
+        self.status_view.response_display.setPlainText("Parada de emergência acionada.")
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -161,6 +220,7 @@ class MainWindow(QMainWindow):
             "Aplicativos",
             "Sites",
             "Rotinas",
+            "Conhecimento",
             "Histórico",
             "Voz e IA",
             "Preferências",
@@ -182,6 +242,11 @@ class MainWindow(QMainWindow):
             self.orchestrator.routines_repo,
             self.orchestrator.registry,
         )
+        self.knowledge_view = KnowledgeView(
+            self.orchestrator.settings_repo,
+            MemoriesRepo(self.orchestrator.db),
+            self.orchestrator,
+        )
         self.history_view = HistoryView(self.orchestrator.history_repo)
         self.voice_ai_settings_view = VoiceAISettingsView(
             self.orchestrator.settings_repo,
@@ -197,6 +262,7 @@ class MainWindow(QMainWindow):
             self.apps_view,
             self.sites_view,
             self.routines_view,
+            self.knowledge_view,
             self.history_view,
             self.voice_ai_settings_view,
             self.preferences_view,
@@ -299,6 +365,8 @@ class MainWindow(QMainWindow):
                 self.apps_view.refresh()
             elif current is self.sites_view:
                 self.sites_view.refresh()
+            elif current is self.knowledge_view:
+                self.knowledge_view.refresh()
             elif current is self.routines_view:
                 self.routines_view.refresh_actions_catalog()
                 self.routines_view.refresh()
@@ -474,7 +542,7 @@ class MainWindow(QMainWindow):
                     if (
                         active_task is None
                         or active_task.status != TaskStatus.PAUSED
-                        or f"task:{active_task.task_id}" != request.confirmation_token
+                        or f"task:{active_task.confirmation_id}" != request.confirmation_token
                     ):
                         self._sync_conversation()
                         return
@@ -605,7 +673,48 @@ class MainWindow(QMainWindow):
             self._typed_turn = (self.submit_text_command, (text,))
             self._allow_manual_turn("waiting")
             return
+        if self.worker.is_busy():
+            return
+        from panda.core.ui_workflow import COMMAND, button_request
+        import re
+        cmd = re.sub(r"^(?:(?:ei|ok)\s+)?panda[,\s]+", "", text.strip(), flags=re.I)
+        plan = self.orchestrator.task_runner.active_task
+        if plan and self.orchestrator.confirmation_gate.is_affirmative_ptbr(text):
+            self._restore_task_target(plan)
+        elif not plan and (button_request(cmd) or COMMAND.match(cmd) or re.match(
+                r"(?:iniciar?|começar?|gravar?) (?:a )?demonstra[cç][aã]o |"
+                r"(?:executar?|execute|rodar?) (?:o )?procedimento ", cmd, re.I)):
+            if not self._choose_task_target():
+                return
         self.worker.submit_text(text, source="text", speak=not self.orchestrator.silent_mode)
+
+    def _choose_task_target(self):
+        from PySide6.QtWidgets import QInputDialog
+        from panda.services.window_manager import Win32WindowManager
+        manager = Win32WindowManager()
+        windows = manager.list_windows()
+        if not windows:
+            self.status_view.response_display.setPlainText("Nenhuma janela de destino disponível.")
+            return False
+        labels = [f"{i+1}. {w.process_name} — {w.title}" for i, w in enumerate(windows)]
+        generation = self.orchestrator._generation
+        label, ok = QInputDialog.getItem(self, "Automação", "Escolha a janela de destino", labels, 0, False)
+        if not ok or generation != self.orchestrator._generation:
+            return False
+        window = windows[labels.index(label)]
+        if manager.get_window_pid(window.hwnd) != window.pid or not manager.focus_window(window.hwnd):
+            self.status_view.response_display.setPlainText("Não consegui focar a janela selecionada.")
+            return False
+        self.orchestrator.ui_workflow.selected_window = (window.hwnd, window.pid, window.process_name)
+        return True
+
+    def _restore_task_target(self, plan):
+        identity = plan.shared_data.get("identity")
+        if identity and plan.shared_data.get("ui_workflow"):
+            from panda.services.window_manager import Win32WindowManager
+            manager = Win32WindowManager()
+            if manager.get_window_pid(identity[0]) == identity[1]:
+                manager.focus_window(identity[0])
 
     @Slot(str, bool)
     def submit_confirmation(self, token: str, approved: bool) -> None:
@@ -613,6 +722,9 @@ class MainWindow(QMainWindow):
             self._typed_turn = (self.submit_confirmation, (token, approved))
             self._allow_manual_turn("waiting")
             return
+        plan = self.orchestrator.task_runner.active_task
+        if approved and plan and token == f"task:{plan.confirmation_id}":
+            self._restore_task_target(plan)
         self.worker.submit_confirm(token, approved, speak=not self.orchestrator.silent_mode)
 
     @Slot(str)
@@ -812,6 +924,10 @@ class MainWindow(QMainWindow):
         if self._is_shut_down:
             return
         self._is_shut_down = True
+        self.progress_timer.stop()
+        self.emergency_key.unregister()
+        self.emergency_key.remove_filter()
+        self.orchestrator.emergency_stop()
         self.orchestrator.on_show_text_window = None
         self.orchestrator.on_request_user_input = None
         for dlg in list(self._text_dialogs):
@@ -833,6 +949,7 @@ class MainWindow(QMainWindow):
             self.floating_avatar.close()
         self.wake_listener.shutdown()
         self.apps_view.shutdown()
+        self.knowledge_view.shutdown()
         self.worker.shutdown()
 
     def closeEvent(self, event: QCloseEvent) -> None:

@@ -94,3 +94,5 @@ class ActionDependencies:
     audio_backend: Any | None = None
     local_music_service: Any | None = None
     spotify_service: Any | None = None
+    perception_service: Any | None = None
+    ui_action_service: Any | None = None
