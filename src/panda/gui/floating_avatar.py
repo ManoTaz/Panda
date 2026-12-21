@@ -2,16 +2,46 @@
 
 from __future__ import annotations
 
+import ctypes
+import sys
 import time
 import weakref
+from math import sin
 
-from PySide6.QtCore import QPoint, Qt, QTimer, Signal
+from PySide6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, Qt, QTimer, Signal
 from PySide6.QtGui import QMouseEvent, QPainter
 from PySide6.QtWidgets import QApplication, QMenu, QWidget
 
 from panda.core.orchestrator import AssistantState, PipelineResult
 from panda.gui.avatar_art import draw_avatar
 from panda.gui.speech_bubble import SpeechBubblePopup, work_area
+
+_HWND_TOPMOST = -1
+_SWP_NOSIZE = 0x0001
+_SWP_NOMOVE = 0x0002
+_SWP_NOACTIVATE = 0x0010
+
+
+def _enforce_topmost(widget: QWidget | None) -> bool:
+    """Reforça HWND_TOPMOST no Windows sem roubar foco (seguro em offscreen/testes)."""
+    if widget is None or sys.platform != "win32":
+        return False
+    try:
+        hwnd = int(widget.winId())
+        if not hwnd:
+            return False
+        ctypes.windll.user32.SetWindowPos(
+            hwnd,
+            _HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            _SWP_NOSIZE | _SWP_NOMOVE | _SWP_NOACTIVATE,
+        )
+        return True
+    except Exception:
+        return False
 
 _STATE_TOOLTIPS: dict[AssistantState, str] = {
     AssistantState.IDLE: "Panda — Clique para falar",
@@ -59,11 +89,20 @@ class FloatingAvatarWidget(QWidget):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
         self._state: AssistantState = AssistantState.IDLE
+        self._emotion: str = "neutral"
         self._silent_mode: bool = False
         self._bubbles_enabled: bool = True
         self._countdown_enabled: bool = True
+        self._floating_enabled: bool = True
+        self._contextual_animations: bool = True
+        self._motion_paused_until: float = 0.0
+        self._vision_origin: QPoint | None = None
+        self._move_anim: QPropertyAnimation | None = None
         self._countdown_duration: float = 0.0
         self._countdown_deadline: float = 0.0
+        self._topmost_timer = QTimer(self)
+        self._topmost_timer.setInterval(2500)
+        self._topmost_timer.timeout.connect(self._ensure_topmost)
         self._positioned: bool = False
         self._drag_start_global: QPoint | None = None
         self._drag_origin_pos: QPoint | None = None
@@ -84,6 +123,8 @@ class FloatingAvatarWidget(QWidget):
         self._action_wake_word = self._menu.addAction('Escuta Contínua ("Panda")')
         self._action_wake_word.setCheckable(True)
         self._action_open = self._menu.addAction("Abrir Painel Completo")
+        self._action_pause_motion = self._menu.addAction("Ficar parada (1h)")
+        self._action_pause_motion.triggered.connect(self._toggle_motion_pause)
         self._action_silent = self._menu.addAction("Modo Silencioso (só balões)")
         self._action_silent.setCheckable(True)
         self._menu.addSeparator()
@@ -127,6 +168,91 @@ class FloatingAvatarWidget(QWidget):
         if not self._countdown_enabled:
             self.stop_countdown()
 
+    def set_floating_enabled(self, enabled: bool) -> None:
+        self._floating_enabled = bool(enabled)
+        self.update()
+
+    def set_contextual_animations_enabled(self, enabled: bool) -> None:
+        self._contextual_animations = bool(enabled)
+
+    def is_motion_paused(self) -> bool:
+        if self._motion_paused_until <= 0.0:
+            return False
+        if time.monotonic() >= self._motion_paused_until:
+            self._motion_paused_until = 0.0
+            self._action_pause_motion.setText("Ficar parada (1h)")
+            return False
+        return True
+
+    def pause_motion(self, minutes: int = 60) -> None:
+        mins = max(1, min(int(minutes), 480))
+        self._motion_paused_until = time.monotonic() + (mins * 60.0)
+        self._action_pause_motion.setText("Voltar a se mexer")
+        self.update()
+
+    def resume_motion(self) -> None:
+        self._motion_paused_until = 0.0
+        self._action_pause_motion.setText("Ficar parada (1h)")
+        self.update()
+
+    def _toggle_motion_pause(self) -> None:
+        if self.is_motion_paused():
+            self.resume_motion()
+        else:
+            self.pause_motion(60)
+
+    def _ensure_topmost(self) -> None:
+        if self.isVisible():
+            _enforce_topmost(self)
+        if self.bubble.isVisible():
+            _enforce_topmost(self.bubble)
+
+    def _animate_to(self, target: QPoint, duration_ms: int = 300) -> None:
+        if self._move_anim is not None:
+            self._move_anim.stop()
+        anim = QPropertyAnimation(self, b"pos", self)
+        anim.setDuration(max(80, int(duration_ms)))
+        anim.setStartValue(self.pos())
+        anim.setEndValue(target)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._move_anim = anim
+        anim.start()
+
+    def move_to_position(self, position: str = "opposite") -> None:
+        pos_key = (position or "opposite").strip().casefold()
+        screens = QApplication.screens()
+        current_screen = self.screen() or QApplication.primaryScreen()
+        if current_screen is None:
+            return
+        if pos_key == "other_monitor" and len(screens) > 1:
+            target_screen = next((s for s in screens if s is not current_screen), current_screen)
+        else:
+            target_screen = current_screen
+        area = target_screen.availableGeometry()
+        pad = 22
+        left_x = area.left() + pad
+        right_x = max(left_x, area.right() - self.width() - pad)
+        top_y = area.top() + pad
+        bot_y = max(top_y, area.bottom() - self.height() - pad)
+
+        if pos_key == "opposite":
+            mid_x = area.left() + area.width() // 2
+            dest_x = left_x if (self.x() + self.width() // 2) > mid_x else right_x
+            dest_y = max(top_y, min(self.y(), bot_y))
+        elif pos_key == "top_left":
+            dest_x, dest_y = left_x, top_y
+        elif pos_key == "top_right":
+            dest_x, dest_y = right_x, top_y
+        elif pos_key == "bottom_left":
+            dest_x, dest_y = left_x, bot_y
+        elif pos_key == "other_monitor":
+            dest_x, dest_y = right_x, bot_y
+        else:
+            dest_x, dest_y = right_x, bot_y
+
+        self._positioned = True
+        self._animate_to(QPoint(dest_x, dest_y), 300)
+
     def start_countdown(self, duration_s: float) -> None:
         dur = max(0.1, float(duration_s))
         self._countdown_duration = dur
@@ -158,13 +284,28 @@ class FloatingAvatarWidget(QWidget):
         self.setToolTip(prefix + _STATE_TOOLTIPS.get(self._state, "Panda"))
 
     def set_state(self, state: AssistantState) -> None:
+        prev_state = self._state
         state = AssistantState(state)
         self._state = state
         if state != AssistantState.AWAITING_FOLLOWUP:
             self._countdown_duration = 0.0
             self._countdown_deadline = 0.0
+        if state in (AssistantState.AWAITING_CONFIRMATION, AssistantState.AWAITING_CLARIFICATION):
+            self._emotion = "neutral"
         if self.isVisible():
             self._clock.start(100 if state == AssistantState.IDLE else 40)
+            _enforce_topmost(self)
+        # Varredura horizontal suave opcional durante Visão
+        if self._contextual_animations and not self.is_motion_paused() and self.isVisible():
+            if state == AssistantState.VISION and prev_state != AssistantState.VISION:
+                self._vision_origin = self.pos()
+                area = work_area(self)
+                glide_x = self.x() - 48 if (self.x() - area.left()) > 60 else self.x() + 48
+                self._animate_to(QPoint(max(area.left(), min(glide_x, area.right() - self.width())), self.y()), 280)
+            elif prev_state == AssistantState.VISION and state != AssistantState.VISION and self._vision_origin is not None:
+                origin = self._vision_origin
+                self._vision_origin = None
+                self._animate_to(origin, 260)
         self._action_interrupt.setEnabled(state == AssistantState.RESPONDING)
         self._update_tooltip()
         self.update()
@@ -191,6 +332,8 @@ class FloatingAvatarWidget(QWidget):
             confirmation_token=confirmation_token,
             timeout_ms=timeout_ms,
         )
+        _enforce_topmost(self.bubble)
+        _enforce_topmost(self)
 
     def preview_writing(self, text: str, first: bool) -> None:
         if not self._bubbles_enabled or not self.isVisible():
@@ -222,6 +365,10 @@ class FloatingAvatarWidget(QWidget):
         if token and result.confirmation_label == "Inserir":
             title = "Revisar texto"
         self.bubble.confirm_button.setText(result.confirmation_label)
+        if result.status in {"error", "ai_error", "execution_error"} or token:
+            self._emotion = "neutral"
+        else:
+            self._emotion = str(getattr(result, "emotion", "neutral") or "neutral")
         self.show_bubble(
             result.message,
             title=title,
@@ -245,9 +392,11 @@ class FloatingAvatarWidget(QWidget):
             self._screen_connected = True
         self._watch_screen(self.screen())
         self._clock.start(100 if self._state == AssistantState.IDLE else 40)
+        self._topmost_timer.start()
         if not self._positioned:
             self.position_bottom_right()
         super().showEvent(event)  # type: ignore[arg-type]
+        _enforce_topmost(self)
 
     def _watch_screen(self, screen):
         if self._screen is screen:
@@ -275,6 +424,7 @@ class FloatingAvatarWidget(QWidget):
 
     def hideEvent(self, event):
         self._clock.stop()
+        self._topmost_timer.stop()
         self.bubble.hide()
         super().hideEvent(event)
 
@@ -350,14 +500,22 @@ class FloatingAvatarWidget(QWidget):
         if not isinstance(level, (float, int)):
             level = 0
         countdown = self.countdown_fraction() if self._state == AssistantState.AWAITING_FOLLOWUP else None
+        t = time.monotonic() - self._start
+        float_dy = (
+            2.5 * sin(t * 1.4)
+            if self._floating_enabled and not self.is_motion_paused()
+            else 0.0
+        )
         with QPainter(self) as painter:
             draw_avatar(
                 painter,
                 self._state,
-                time.monotonic() - self._start,
+                t,
                 level,
                 self._conversation_active,
                 countdown=countdown,
+                emotion=self._emotion,
+                float_dy=float_dy,
             )
 
 

@@ -111,6 +111,37 @@ def badge(p: QPainter, state: State, t: float):
     p.restore()
 
 
+VALID_EMOTIONS = frozenset({"neutral", "proud", "curious", "shy", "worried", "excited"})
+
+
+def _draw_emotion_details(p: QPainter, emotion: str, t: float) -> None:
+    """Desenha detalhes expressivos sutis preservando anel, cor e badge funcional."""
+    if emotion == "proud":
+        # Sobrancelhas confiantes e brilho discreto
+        for sign in (-1, 1):
+            _curve(p, (sign * 8, -14), (sign * 13, -17), (sign * 18, -13), 2.1)
+        _dot(p, -20, -14, 1.8, 1.8, "#ffe560")
+    elif emotion == "curious":
+        # Sobrancelha esquerda erguida e leve brilho lateral
+        _curve(p, (-17, -15), (-13, -20), (-8, -15), 2.1)
+        _dot(p, 21, -12, 1.6, 1.6, "#75e9ff")
+    elif emotion == "shy":
+        # Rubor mais quente nas bochechas
+        for sign in (-1, 1):
+            _dot(p, sign * 20, 12, 10.0, 7.5, _gradient(sign * 20, 12, 9.5, "#ff7d97", "#00ff7d97"))
+            _curve(p, (sign * 8, -13), (sign * 13, -11), (sign * 18, -14), 1.8)
+    elif emotion == "worried":
+        # Sobrancelhas inclinadas e gotinha discreta
+        for sign in (-1, 1):
+            _curve(p, (sign * 7, -16), (sign * 13, -14), (sign * 19, -10), 2.1)
+        _dot(p, 22, -8 + 0.8 * sin(t * 4), 2.2, 3.0, "#77baff")
+    elif emotion == "excited":
+        # Estrelinhas/brilhos discretos ao lado da cabeça
+        pulse = 1.4 + 0.6 * max(0.0, sin(t * 7))
+        _dot(p, -24, -10, pulse, pulse, "#ffe560")
+        _dot(p, 24, -11, pulse * 0.9, pulse * 0.9, "#70f4b1")
+
+
 def draw_avatar(
     p: QPainter,
     state: State,
@@ -118,7 +149,10 @@ def draw_avatar(
     level: float,
     conversation: bool,
     countdown: float | None = None,
+    emotion: str = "neutral",
+    float_dy: float = 0.0,
 ):
+    emo = emotion if emotion in VALID_EMOTIONS else "neutral"
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     pulse = (1 + sin(6*t)) / 2
     ring = QColor(MINT)
@@ -138,7 +172,7 @@ def draw_avatar(
         p.setPen(_pen("#75e9ff", 2))
         p.drawArc(QRectF(2,4,80,80), int(55*t*16), 100*16)
     p.save()
-    p.translate(42, 44)
+    p.translate(42, 44 + float(float_dy))
     if state in (State.AWAITING_CLARIFICATION, State.AWAITING_FOLLOWUP):
         p.rotate(-10 if state == State.AWAITING_CLARIFICATION else -5)
     for sign in (-1, 1):
@@ -197,6 +231,8 @@ def draw_avatar(
         _curve(p,(-4,13),(0,9),(4,13))
     else:
         _curve(p,(-6,10),(0,18),(6,10),2.5)
+    if emo != "neutral":
+        _draw_emotion_details(p, emo, t)
     p.restore()
     p.save()
     p.translate(70,68)

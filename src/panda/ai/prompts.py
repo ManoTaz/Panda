@@ -185,6 +185,11 @@ def build_system_prompt(ctx: InterpretationContext) -> str:
 
     if profile:
         lines.insert(1, profile)
+    lines.append(
+        'Em respostas normais em JSON (kind="reply"), você pode incluir opcionalmente '
+        '"emotion" ("neutral", "proud", "curious", "shy", "worried" ou "excited"); '
+        'mantenha sempre "neutral" em erros, alertas críticos e confirmações.'
+    )
     lines.append(followup)
     return "\n".join(lines)
 

@@ -46,6 +46,8 @@ OVERRIDABLE_SETTING_KEYS: tuple[str, ...] = (
     "kokoro_speed",
     "tts_backend",
     "floating_avatar_enabled",
+    "avatar_floating_enabled",
+    "avatar_contextual_animations",
     "speech_bubbles_enabled",
     "start_minimized_to_avatar",
     "confirm_close_app",
@@ -108,6 +110,8 @@ class PandaConfig(BaseModel):
     tts_backend: Literal["auto", "kokoro", "piper", "sapi", "none"] = "auto"
 
     floating_avatar_enabled: bool = True
+    avatar_floating_enabled: bool = True
+    avatar_contextual_animations: bool = True
     speech_bubbles_enabled: bool = True
     start_minimized_to_avatar: bool = False
     confirm_close_app: bool = False

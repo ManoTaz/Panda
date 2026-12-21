@@ -110,6 +110,16 @@ class MainWindow(QMainWindow):
         self._text_dialogs: list[TextDisplayDialog] = []
         self.orchestrator.on_show_text_window = self._emit_show_text_window
         self.orchestrator.on_request_user_input = self._request_user_input_blocking
+        if self.floating_avatar is not None:
+            self.orchestrator.on_move_avatar = lambda pos: QTimer.singleShot(
+                0, self.floating_avatar, lambda p=pos: self.floating_avatar.move_to_position(p)
+            )
+            self.orchestrator.on_pause_avatar_motion = lambda mins: QTimer.singleShot(
+                0, self.floating_avatar, lambda m=mins: self.floating_avatar.pause_motion(m)
+            )
+            self.orchestrator.on_resume_avatar_motion = lambda: QTimer.singleShot(
+                0, self.floating_avatar, self.floating_avatar.resume_motion
+            )
         self.worker = PipelineWorker(self.orchestrator)
         self._writing = False
         self._writing_stopped = False
@@ -1078,6 +1088,9 @@ class MainWindow(QMainWindow):
         self.orchestrator.emergency_stop()
         self.orchestrator.on_show_text_window = None
         self.orchestrator.on_request_user_input = None
+        self.orchestrator.on_move_avatar = None
+        self.orchestrator.on_pause_avatar_motion = None
+        self.orchestrator.on_resume_avatar_motion = None
         for dlg in list(self._text_dialogs):
             try:
                 dlg.close()

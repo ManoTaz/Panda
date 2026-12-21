@@ -56,12 +56,16 @@ class ClarificationRequired(BaseModel):
     missing_slots: list[str] = Field(default_factory=list)
 
 
+AvatarEmotion = Literal["neutral", "proud", "curious", "shy", "worried", "excited"]
+
+
 class DirectReply(BaseModel):
     """Interpreter result containing a direct pt-BR conversational reply."""
 
     kind: Literal["reply"] = "reply"
     expects_reply: bool | None = None
     end_session: bool = False
+    emotion: AvatarEmotion = "neutral"
     message: str
 
 

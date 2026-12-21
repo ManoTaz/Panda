@@ -143,6 +143,13 @@ class PreferencesView(QWidget):
         )
         form.addRow("Modo Foco (fechar distração):", self.focus_auto_close_checkbox)
 
+        # Fase 5.1: Avatar vivo
+        self.avatar_floating_checkbox = QCheckBox("Flutuação suave do avatar")
+        form.addRow("Avatar (floating):", self.avatar_floating_checkbox)
+
+        self.avatar_contextual_checkbox = QCheckBox("Animações contextuais do avatar (ex.: varredura na Visão)")
+        form.addRow("Avatar (animações):", self.avatar_contextual_checkbox)
+
         self.advanced_toggle_button = QPushButton("Opções avançadas de continuidade ▸")
         self.advanced_toggle_button.setCheckable(True)
         self.advanced_toggle_button.toggled.connect(self._toggle_advanced_continuity)
@@ -318,6 +325,8 @@ class PreferencesView(QWidget):
         self.emergency_hotkey_input.setText(str(getattr(cfg, "emergency_stop_hotkey", "Ctrl+Alt+Escape")))
         self.focus_visual_check_checkbox.setChecked(bool(getattr(cfg, "focus_visual_check_enabled", True)))
         self.focus_auto_close_checkbox.setChecked(bool(getattr(cfg, "focus_auto_close_enabled", False)))
+        self.avatar_floating_checkbox.setChecked(bool(getattr(cfg, "avatar_floating_enabled", True)))
+        self.avatar_contextual_checkbox.setChecked(bool(getattr(cfg, "avatar_contextual_animations", True)))
         self.followup_question_timeout_spin.setValue(float(cfg.followup_question_timeout_s))
         self.farewell_ends_session_checkbox.setChecked(bool(cfg.farewell_ends_session))
         self.followup_countdown_ring_checkbox.setChecked(bool(cfg.followup_countdown_ring))
@@ -413,6 +422,8 @@ class PreferencesView(QWidget):
                 "emergency_stop_hotkey": self.emergency_hotkey_input.text().strip() or "Ctrl+Alt+Escape",
                 "focus_visual_check_enabled": self.focus_visual_check_checkbox.isChecked(),
                 "focus_auto_close_enabled": self.focus_auto_close_checkbox.isChecked(),
+                "avatar_floating_enabled": self.avatar_floating_checkbox.isChecked(),
+                "avatar_contextual_animations": self.avatar_contextual_checkbox.isChecked(),
                 "farewell_ends_session": self.farewell_ends_session_checkbox.isChecked(),
                 "followup_countdown_ring": self.followup_countdown_ring_checkbox.isChecked(),
                 "interrupt_by_hotkey": self.interrupt_by_hotkey_checkbox.isChecked(),

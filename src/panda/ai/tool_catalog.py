@@ -62,6 +62,11 @@ _DOMAINS = (
         "lock_computer sleep_computer shutdown_computer restart_computer",
     ),
     _domain(
+        r"sai da frente|avatar|canto|fica parada|fique parada|fica quietinha|"
+        r"para de mexer|pode mexer|voltar a mexer",
+        "move_avatar pause_avatar_motion resume_avatar_motion",
+    ),
+    _domain(
         r"janela|mostrar na tela|exibir texto|pra copiar|para copiar|cartao",
         "show_text_window",
     ),

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -89,6 +89,23 @@ class ShowTextWindowArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     title: str = Field(..., min_length=1, max_length=120, description="Título da janela de exibição.")
     content: str = Field(..., min_length=1, description="Texto completo a exibir para leitura e cópia.")
+
+
+AvatarPosition = Literal["opposite", "top_left", "top_right", "bottom_left", "bottom_right", "other_monitor"]
+
+
+class MoveAvatarArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    position: AvatarPosition = "opposite"
+
+
+class PauseAvatarMotionArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    minutes: int = Field(default=60, ge=1, le=480)
+
+
+class EmptyAvatarArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
 
 
 def register_core_actions(registry: FunctionRegistry, deps: ActionDependencies) -> None:
@@ -278,6 +295,54 @@ def register_core_actions(registry: FunctionRegistry, deps: ActionDependencies) 
         description="Abre uma janela flutuante acima de tudo com um texto, resumo, código ou receita para o usuário ler e copiar.",
         args_model=ShowTextWindowArgs,
         handler=show_text_window,
+        safety_level=SafetyLevel.SAFE,
+        requires_confirmation=False,
+        category="core",
+    )
+
+    def move_avatar(args: MoveAvatarArgs) -> ActionResult:
+        return ActionResult(
+            success=True,
+            message=f"Movi o avatar para '{args.position}'.",
+            data={"position": args.position},
+        )
+
+    def pause_avatar_motion(args: PauseAvatarMotionArgs) -> ActionResult:
+        return ActionResult(
+            success=True,
+            message=f"Tudo bem, vou ficar quietinha por {args.minutes} minuto(s).",
+            data={"minutes": args.minutes},
+        )
+
+    def resume_avatar_motion(_args: EmptyAvatarArgs) -> ActionResult:
+        return ActionResult(
+            success=True,
+            message="Voltei a me mexer!",
+        )
+
+    registry.register(
+        name="move_avatar",
+        description="Move suavemente o avatar da Panda para outro canto ou monitor.",
+        args_model=MoveAvatarArgs,
+        handler=move_avatar,
+        safety_level=SafetyLevel.SAFE,
+        requires_confirmation=False,
+        category="core",
+    )
+    registry.register(
+        name="pause_avatar_motion",
+        description="Pausa temporariamente a flutuação e animações do avatar.",
+        args_model=PauseAvatarMotionArgs,
+        handler=pause_avatar_motion,
+        safety_level=SafetyLevel.SAFE,
+        requires_confirmation=False,
+        category="core",
+    )
+    registry.register(
+        name="resume_avatar_motion",
+        description="Retoma a flutuação e animações do avatar.",
+        args_model=EmptyAvatarArgs,
+        handler=resume_avatar_motion,
         safety_level=SafetyLevel.SAFE,
         requires_confirmation=False,
         category="core",

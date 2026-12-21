@@ -203,6 +203,7 @@ class PipelineResult(BaseModel):
     retry_listening: bool = False
     expects_reply: bool = False
     end_session: bool = False
+    emotion: str = "neutral"
     sources: list[tuple[str, str]] = Field(default_factory=list)
     error_message: str | None = None
     history_id: int | None = None
@@ -345,6 +346,9 @@ class PandaOrchestrator:
         self._last_insertion = None
         self.on_writing_preview: Callable[[str], None] | None = None
         self.on_show_text_window: Callable[[str, str], None] | None = None
+        self.on_move_avatar: Callable[[str], None] | None = None
+        self.on_pause_avatar_motion: Callable[[int], None] | None = None
+        self.on_resume_avatar_motion: Callable[[], None] | None = None
         self.on_request_user_input: Callable[[str, str], str | None] | None = None
         self.uia_observer: Callable[[], Any] | None = None
         from panda.core.ui_workflow import UIWorkflow
@@ -1366,6 +1370,7 @@ class PandaOrchestrator:
                 message=interpretation.message,
                 expects_reply=False if interpretation.end_session else expects_answer(interpretation),
                 end_session=bool(interpretation.end_session),
+                emotion=interpretation.emotion,
                 retry_listening=False if interpretation.end_session else normalize_phrase(interpretation.message).endswith(
                     ("pode repetir", "poderia repetir", "pode repetir por favor",
                      "pode repetir o comando", "pode falar de novo")
@@ -1416,6 +1421,27 @@ class PandaOrchestrator:
                         self.on_show_text_window(validated_sw.title, validated_sw.content)
                     res_sw = spec_sw.handler(validated_sw)
                     return self._research_reply(res_sw.message, speak, transcript=transcript, status="reply")
+                except (ActionNotFoundError, ActionValidationError):
+                    pass
+            if interpretation.calls and interpretation.calls[0].name in {
+                "move_avatar",
+                "pause_avatar_motion",
+                "resume_avatar_motion",
+            }:
+                act_name = interpretation.calls[0].name
+                try:
+                    spec_av, validated_av = self.registry.validate_call(
+                        act_name,
+                        interpretation.calls[0].arguments,
+                    )
+                    if act_name == "move_avatar" and callable(self.on_move_avatar):
+                        self.on_move_avatar(validated_av.position)
+                    elif act_name == "pause_avatar_motion" and callable(self.on_pause_avatar_motion):
+                        self.on_pause_avatar_motion(validated_av.minutes)
+                    elif act_name == "resume_avatar_motion" and callable(self.on_resume_avatar_motion):
+                        self.on_resume_avatar_motion()
+                    res_av = spec_av.handler(validated_av)
+                    return self._research_reply(res_av.message, speak, transcript=transcript, status="reply")
                 except (ActionNotFoundError, ActionValidationError):
                     pass
             if interpretation.calls and interpretation.calls[0].name == "lookup_web":

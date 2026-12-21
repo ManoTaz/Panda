@@ -374,10 +374,13 @@ class OllamaInterpreter(CommandInterpreter):
         if kind == "reply" and "message" in parsed:
             flag = parsed.get("expects_reply")
             end_flag = parsed.get("end_session")
+            raw_emotion = str(parsed.get("emotion") or "neutral").strip().casefold()
+            emotion = raw_emotion if raw_emotion in {"neutral", "proud", "curious", "shy", "worried", "excited"} else "neutral"
             return DirectReply(
                 message=str(parsed["message"]),
                 expects_reply=flag if isinstance(flag, bool) else None,
                 end_session=bool(end_flag) if isinstance(end_flag, bool) else False,
+                emotion=emotion,  # type: ignore[arg-type]
             )
 
         if "message" in parsed and len(parsed) == 1:
