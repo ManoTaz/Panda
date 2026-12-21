@@ -79,6 +79,14 @@ class StatusView(QWidget):
         self.state_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.state_badge.setMinimumWidth(170)
         header.addWidget(self.state_badge)
+
+        self.focus_badge = QLabel("")
+        self.focus_badge.setStyleSheet(
+            "background: #1f3b4d; color: #2de2d6; border-radius: 10px; "
+            "padding: 3px 10px; font-weight: 600;"
+        )
+        self.focus_badge.hide()
+        header.addWidget(self.focus_badge)
         root.addLayout(header)
 
         # Banner de atalho global / avisos
@@ -294,6 +302,13 @@ class StatusView(QWidget):
             widget = item.widget()
             if widget is not None:
                 widget.deleteLater()
+
+    def set_focus_badge(self, remaining_minutes: int | None) -> None:
+        if remaining_minutes is None:
+            self.focus_badge.hide()
+            return
+        self.focus_badge.setText(f"Modo Foco: {remaining_minutes} min")
+        self.focus_badge.show()
 
     def set_state(self, state: AssistantState | str) -> None:
         key = state.value if isinstance(state, AssistantState) else str(state)

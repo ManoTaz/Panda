@@ -103,7 +103,7 @@ def test_build_orchestrator_registers_all_actions_and_cli_gui_bootstrap(
     orchestrator, db = build_orchestrator(data_dir=data_dir, silent_mode=True)
     try:
         specs = orchestrator.registry.list_specs()
-        assert len(specs) == 59
+        assert len(specs) == 67
         assert {s.category for s in specs} == {
             "core",
             "apps",
@@ -116,8 +116,10 @@ def test_build_orchestrator_registers_all_actions_and_cli_gui_bootstrap(
             "documents",
             "memory",
             "ui_universal",
+            "focus",
+            "reminders",
         }
-        assert db.applied_migrations() == [1, 2]
+        assert db.applied_migrations() == [1, 2, 3, 4]
     finally:
         db.close()
 
@@ -192,7 +194,7 @@ def test_full_e2e_voice_routine_music_security_gui_and_wal_persistence(
             ),
         )
         register_all_actions(registry, deps)
-        assert len(registry) == 59
+        assert len(registry) == 67
 
         # Persist preference + multi-step routine with destructive step
         settings_repo.set_many(

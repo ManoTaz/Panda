@@ -132,6 +132,17 @@ class PreferencesView(QWidget):
         self.emergency_hotkey_input.setPlaceholderText("Ctrl+Alt+Escape")
         form.addRow("Atalho de emergência:", self.emergency_hotkey_input)
 
+        # Fase 4.1: Modo Foco
+        self.focus_visual_check_checkbox = QCheckBox(
+            "Verificação visual local em abas ambíguas do navegador"
+        )
+        form.addRow("Modo Foco (visão):", self.focus_visual_check_checkbox)
+
+        self.focus_auto_close_checkbox = QCheckBox(
+            "Encerramento automático gentil após avisar (avançado, WM_CLOSE)"
+        )
+        form.addRow("Modo Foco (fechar distração):", self.focus_auto_close_checkbox)
+
         self.advanced_toggle_button = QPushButton("Opções avançadas de continuidade ▸")
         self.advanced_toggle_button.setCheckable(True)
         self.advanced_toggle_button.toggled.connect(self._toggle_advanced_continuity)
@@ -305,6 +316,8 @@ class PreferencesView(QWidget):
         if auto_idx >= 0:
             self.autonomy_level_combo.setCurrentIndex(auto_idx)
         self.emergency_hotkey_input.setText(str(getattr(cfg, "emergency_stop_hotkey", "Ctrl+Alt+Escape")))
+        self.focus_visual_check_checkbox.setChecked(bool(getattr(cfg, "focus_visual_check_enabled", True)))
+        self.focus_auto_close_checkbox.setChecked(bool(getattr(cfg, "focus_auto_close_enabled", False)))
         self.followup_question_timeout_spin.setValue(float(cfg.followup_question_timeout_s))
         self.farewell_ends_session_checkbox.setChecked(bool(cfg.farewell_ends_session))
         self.followup_countdown_ring_checkbox.setChecked(bool(cfg.followup_countdown_ring))
@@ -398,6 +411,8 @@ class PreferencesView(QWidget):
                 "proactivity_level": self.proactivity_combo.currentText() or "equilibrada",
                 "autonomy_level": int(self.autonomy_level_combo.currentData() if self.autonomy_level_combo.currentData() is not None else 2),
                 "emergency_stop_hotkey": self.emergency_hotkey_input.text().strip() or "Ctrl+Alt+Escape",
+                "focus_visual_check_enabled": self.focus_visual_check_checkbox.isChecked(),
+                "focus_auto_close_enabled": self.focus_auto_close_checkbox.isChecked(),
                 "farewell_ends_session": self.farewell_ends_session_checkbox.isChecked(),
                 "followup_countdown_ring": self.followup_countdown_ring_checkbox.isChecked(),
                 "interrupt_by_hotkey": self.interrupt_by_hotkey_checkbox.isChecked(),

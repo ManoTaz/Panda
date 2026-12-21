@@ -96,3 +96,5 @@ class ActionDependencies:
     spotify_service: Any | None = None
     perception_service: Any | None = None
     ui_action_service: Any | None = None
+    focus_service: Any | None = None
+    reminders_service: Any | None = None

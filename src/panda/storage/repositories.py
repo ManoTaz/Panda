@@ -5,15 +5,17 @@ from __future__ import annotations
 import json
 import sqlite3
 import unicodedata
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from panda.storage.database import DatabaseManager
 from panda.storage.models import (
     CommandHistoryEntry,
     FavoriteSite,
+    FocusSessionRecord,
     MemoryEntry,
     RegisteredApp,
+    ReminderEntry,
     Routine,
     RoutineStep,
 )
@@ -822,3 +824,196 @@ class MemoriesRepo:
                 tuple(clean_ids),
             )
             return int(cur.rowcount or 0)
+
+
+class FocusRepo:
+    """Repositório de sessões e estatísticas locais do Modo Foco."""
+
+    def __init__(self, db: DatabaseManager) -> None:
+        self._db = db
+
+    @staticmethod
+    def _row_to_model(row: sqlite3.Row) -> FocusSessionRecord:
+        return FocusSessionRecord(
+            id=int(row["id"]),
+            goal=str(row["goal"]),
+            planned_minutes=int(row["planned_minutes"]),
+            started_at=str(row["started_at"]),
+            ended_at=str(row["ended_at"]),
+            focused_seconds=float(row["focused_seconds"]),
+            distracted_seconds=float(row["distracted_seconds"]),
+            distraction_count=int(row["distraction_count"]),
+            completed=bool(row["completed"]),
+        )
+
+    def record_session(self, session: FocusSessionRecord) -> int:
+        now = _utc_now_iso()
+        started_at = session.started_at or now
+        ended_at = session.ended_at or now
+        with self._db.transaction() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO focus_sessions (
+                    goal, planned_minutes, started_at, ended_at,
+                    focused_seconds, distracted_seconds, distraction_count, completed
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    session.goal.strip(),
+                    int(session.planned_minutes),
+                    started_at,
+                    ended_at,
+                    float(max(0.0, session.focused_seconds)),
+                    float(max(0.0, session.distracted_seconds)),
+                    int(max(0, session.distraction_count)),
+                    1 if session.completed else 0,
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def list_recent(self, days: int = 7) -> list[FocusSessionRecord]:
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=max(1, int(days)))).isoformat()
+        with self._db.transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM focus_sessions
+                WHERE started_at >= ?
+                ORDER BY started_at DESC, id DESC
+                """,
+                (cutoff,),
+            ).fetchall()
+        return [self._row_to_model(r) for r in rows]
+
+    def get_summary(self, days: int = 7) -> dict[str, Any]:
+        sessions = self.list_recent(days=days)
+        focused = sum(s.focused_seconds for s in sessions)
+        distracted = sum(s.distracted_seconds for s in sessions)
+        distractions = sum(s.distraction_count for s in sessions)
+        completed = sum(1 for s in sessions if s.completed)
+        return {
+            "days": max(1, int(days)),
+            "session_count": len(sessions),
+            "completed_count": completed,
+            "focused_seconds": round(focused, 1),
+            "distracted_seconds": round(distracted, 1),
+            "focused_minutes": round(focused / 60.0, 1),
+            "distracted_minutes": round(distracted / 60.0, 1),
+            "distraction_count": distractions,
+        }
+
+
+class RemindersRepo:
+    """Repositório de alarmes, temporizadores e lembretes locais."""
+
+    def __init__(self, db: DatabaseManager) -> None:
+        self._db = db
+
+    @staticmethod
+    def _row_to_model(row: sqlite3.Row) -> ReminderEntry:
+        return ReminderEntry(
+            id=int(row["id"]),
+            kind=str(row["kind"]),  # type: ignore[arg-type]
+            title=str(row["title"]),
+            trigger_at=str(row["trigger_at"]),
+            created_at=str(row["created_at"]),
+            status=str(row["status"]),  # type: ignore[arg-type]
+            snooze_count=int(row["snooze_count"]),
+        )
+
+    def create(self, entry: ReminderEntry) -> ReminderEntry:
+        now = _utc_now_iso()
+        created_at = entry.created_at or now
+        with self._db.transaction() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO reminders (kind, title, trigger_at, created_at, status, snooze_count)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    entry.kind,
+                    entry.title.strip(),
+                    entry.trigger_at.strip(),
+                    created_at,
+                    entry.status,
+                    int(max(0, entry.snooze_count)),
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM reminders WHERE id = ?",
+                (int(cur.lastrowid),),
+            ).fetchone()
+            assert row is not None
+            return self._row_to_model(row)
+
+    def get_by_id(self, reminder_id: int) -> ReminderEntry | None:
+        with self._db.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM reminders WHERE id = ?",
+                (int(reminder_id),),
+            ).fetchone()
+            return self._row_to_model(row) if row is not None else None
+
+    def list_pending(self) -> list[ReminderEntry]:
+        with self._db.transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM reminders
+                WHERE status = 'pending'
+                ORDER BY trigger_at ASC, id ASC
+                """
+            ).fetchall()
+            return [self._row_to_model(r) for r in rows]
+
+    def list_missed(self) -> list[ReminderEntry]:
+        with self._db.transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM reminders
+                WHERE status = 'missed'
+                ORDER BY trigger_at DESC, id DESC
+                """
+            ).fetchall()
+            return [self._row_to_model(r) for r in rows]
+
+    def mark_fired(self, reminder_id: int) -> bool:
+        with self._db.transaction() as conn:
+            cur = conn.execute(
+                "UPDATE reminders SET status = 'fired' WHERE id = ? AND status = 'pending'",
+                (int(reminder_id),),
+            )
+            return cur.rowcount > 0
+
+    def mark_missed(self, reminder_id: int) -> bool:
+        with self._db.transaction() as conn:
+            cur = conn.execute(
+                "UPDATE reminders SET status = 'missed' WHERE id = ? AND status = 'pending'",
+                (int(reminder_id),),
+            )
+            return cur.rowcount > 0
+
+    def cancel(self, reminder_id: int) -> bool:
+        with self._db.transaction() as conn:
+            cur = conn.execute(
+                "UPDATE reminders SET status = 'cancelled' WHERE id = ? AND status IN ('pending', 'missed')",
+                (int(reminder_id),),
+            )
+            return cur.rowcount > 0
+
+    def reschedule(self, reminder_id: int, new_trigger_at: str) -> ReminderEntry | None:
+        with self._db.transaction() as conn:
+            cur = conn.execute(
+                """
+                UPDATE reminders
+                SET trigger_at = ?, status = 'pending', snooze_count = snooze_count + 1
+                WHERE id = ?
+                """,
+                (new_trigger_at.strip(), int(reminder_id)),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute(
+                "SELECT * FROM reminders WHERE id = ?",
+                (int(reminder_id),),
+            ).fetchone()
+            return self._row_to_model(row) if row is not None else None

@@ -25,6 +25,11 @@ OVERRIDABLE_SETTING_KEYS: tuple[str, ...] = (
     "conversation_temporary",
     "conversation_roots",
     "knowledge_base_enabled",
+    "focus_grace_seconds",
+    "focus_nudge_cooldown_s",
+    "focus_visual_check_enabled",
+    "focus_auto_close_enabled",
+    "focus_allowed_apps",
     "ollama_base_url",
     "ollama_model",
     "ollama_timeout_s",
@@ -137,6 +142,13 @@ class PandaConfig(BaseModel):
     conversation_temporary: bool = True
     conversation_roots: list[Path] = Field(default_factory=list)
     knowledge_base_enabled: bool = False
+    focus_grace_seconds: int = Field(default=15, ge=0, le=300)
+    focus_nudge_cooldown_s: int = Field(default=75, ge=5, le=600)
+    focus_visual_check_enabled: bool = True
+    focus_auto_close_enabled: bool = False
+    focus_allowed_apps: list[str] = Field(
+        default_factory=lambda: ["code.exe", "ruby.exe", "notepad.exe", "obsidian.exe"]
+    )
     confirmation_ttl_seconds: int = Field(default=60, ge=1)
 
     @model_validator(mode="before")

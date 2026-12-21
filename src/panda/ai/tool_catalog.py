@@ -66,6 +66,15 @@ _DOMAINS = (
         "show_text_window",
     ),
     _domain(
+        r"alarme|despertador|temporizador|timer|lembrete|me lembra|me lembre|"
+        r"me avisa|me avise|daqui a|adiar",
+        "set_timer set_alarm_or_reminder list_reminders cancel_reminder",
+    ),
+    _domain(
+        r"modo foco|foco|focar|concentr\w*|estudar|estudo|distrac\w*|excecao|pomodoro|minutos no",
+        "start_focus_mode stop_focus_mode focus_temp_exception focus_status",
+    ),
+    _domain(
         r"lembra|lembrar|memoriz\w*|esquec\w*|memoria|minhas preferencias|guarda que|salva que",
         "remember_info recall_memories forget_memory",
     ),

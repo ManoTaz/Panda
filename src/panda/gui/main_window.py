@@ -143,6 +143,15 @@ class MainWindow(QMainWindow):
         self.progress_timer = QTimer(self)
         self.progress_timer.timeout.connect(self._refresh_progress)
         self.progress_timer.start(150)
+        self._focus_timer = QTimer(self)
+        self._focus_timer.setInterval(4000)
+        self._focus_timer.timeout.connect(self._poll_focus_mode)
+        self._focus_visual_busy = False
+        self._reminders_timer = QTimer(self)
+        self._reminders_timer.setInterval(5000)
+        self._reminders_timer.timeout.connect(self._poll_reminders)
+        QTimer.singleShot(0, self._check_overdue_reminders_startup)
+        self._reminders_timer.start()
 
     def _register_emergency(self, shortcut):
         ok, error = self.emergency_key.re_register(shortcut)
@@ -160,7 +169,146 @@ class MainWindow(QMainWindow):
         if plan and plan.status == TaskStatus.PAUSED and plan.pause_requested:
             self.submit_confirmation(f"task:{plan.confirmation_id}", True)
 
+    def _reminders_service(self):
+        deps = getattr(self.orchestrator, "action_deps", None)
+        return getattr(deps, "reminders_service", None) if deps is not None else None
+
+    def _notify_reminder(self, title: str, message: str) -> None:
+        self.status_view.append_system_message(message)
+        if self.floating_avatar is not None:
+            self.floating_avatar.bubble.show_message(message)
+        if self.tray_icon is not None and hasattr(self.tray_icon, "notify"):
+            try:
+                self.tray_icon.notify(title, message)
+            except Exception:
+                pass
+        if not getattr(self.orchestrator, "silent_mode", False):
+            try:
+                self.orchestrator._speak_safely(message)
+            except Exception:
+                pass
+
+    def _check_overdue_reminders_startup(self) -> None:
+        svc = self._reminders_service()
+        if svc is None:
+            return
+        try:
+            res = svc.check_overdue_on_startup()
+        except Exception:
+            return
+        for entry in res.due_now:
+            label = "Alarme" if entry.kind == "alarm" else ("Temporizador" if entry.kind == "timer" else "Lembrete")
+            self._notify_reminder(label, f"{label}: {entry.title}!")
+        if res.summary_message:
+            self._notify_reminder("Lembretes perdidos", res.summary_message)
+
+    def _poll_reminders(self) -> None:
+        svc = self._reminders_service()
+        if svc is None:
+            return
+        try:
+            due = svc.poll_due()
+        except Exception:
+            return
+        for entry in due:
+            label = "Alarme" if entry.kind == "alarm" else ("Temporizador" if entry.kind == "timer" else "Lembrete")
+            self._notify_reminder(label, f"{label}: {entry.title}!")
+
+    def _focus_service(self):
+        deps = getattr(self.orchestrator, "action_deps", None)
+        svc = getattr(deps, "focus_service", None) if deps is not None else None
+        if svc is not None and getattr(svc, "_visual_classifier", None) is None:
+            from panda.services.focus_mode import classify_focus_screen
+
+            svc._visual_classifier = lambda goal, title: classify_focus_screen(
+                goal,
+                title,
+                interpreter=self.orchestrator.interpreter,
+                capture_fn=self._grab_primary_screen_pil,
+            )
+        return svc
+
+    @staticmethod
+    def _grab_primary_screen_pil():
+        import io
+
+        from PIL import Image
+        from PySide6.QtCore import QBuffer, QIODevice
+
+        screen = QApplication.primaryScreen()
+        if screen is None:
+            return None
+        pixmap = screen.grabWindow(0)
+        if pixmap.isNull():
+            return None
+        qbuf = QBuffer()
+        qbuf.open(QIODevice.OpenModeFlag.WriteOnly)
+        pixmap.save(qbuf, "PNG")
+        data = bytes(qbuf.data())
+        qbuf.close()
+        return Image.open(io.BytesIO(data)).convert("RGB")
+
+    def _poll_focus_mode(self) -> None:
+        svc = self._focus_service()
+        if svc is None or not svc.is_active:
+            self.status_view.set_focus_badge(None)
+            self._focus_timer.stop()
+            return
+        self.status_view.set_focus_badge(svc.remaining_minutes())
+        try:
+            from panda.services.ui_automation import _get_foreground_window_info
+
+            hwnd, title, proc = _get_foreground_window_info()
+        except Exception:
+            hwnd, title, proc = 0, "", ""
+        if not proc:
+            return
+        # Classificação visual de abas ambíguas em thread separada para nunca travar a GUI.
+        if svc.needs_visual_check(proc, title):
+            if self._focus_visual_busy:
+                return
+            img = self._grab_primary_screen_pil()
+            if img is not None:
+                import threading
+
+                from panda.services.focus_mode import classify_focus_screen
+
+                goal = svc.active_session.goal if svc.active_session else ""
+                self._focus_visual_busy = True
+
+                def _classify_bg() -> None:
+                    try:
+                        verdict = classify_focus_screen(
+                            goal,
+                            title,
+                            interpreter=self.orchestrator.interpreter,
+                            image=img,
+                        )
+                        svc.cache_visual_verdict(proc, title, verdict)
+                    finally:
+                        self._focus_visual_busy = False
+
+                threading.Thread(target=_classify_bg, daemon=True).start()
+                return
+        res = svc.tick(proc, title, elapsed_s=4.0, hwnd=hwnd or None)
+        msg = res.completion_message or res.nudge_message
+        if msg:
+            self.status_view.append_system_message(msg)
+            if self.floating_avatar is not None:
+                self.floating_avatar.bubble.show_message(msg)
+        if res.session_completed:
+            self.status_view.set_focus_badge(None)
+            self._focus_timer.stop()
+
     def _refresh_progress(self):
+        svc = self._focus_service()
+        if svc is not None and svc.is_active:
+            self.status_view.set_focus_badge(svc.remaining_minutes())
+            if not self._focus_timer.isActive():
+                self._focus_timer.start()
+        elif self._focus_timer.isActive():
+            self.status_view.set_focus_badge(None)
+            self._focus_timer.stop()
         plan = self.orchestrator.task_runner.active_task
         demo = self.orchestrator.ui_workflow.demo
         button = self.status_view.procedures_button

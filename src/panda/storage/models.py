@@ -67,6 +67,32 @@ class MemoryEntry(BaseModel):
     updated_at: str = ""
 
 
+class FocusSessionRecord(BaseModel):
+    """Registro de sessão concluída ou encerrada do Modo Foco (Fase 4.1)."""
+
+    id: int | None = None
+    goal: str = Field(..., min_length=1)
+    planned_minutes: int = Field(..., ge=1)
+    started_at: str = ""
+    ended_at: str = ""
+    focused_seconds: float = 0.0
+    distracted_seconds: float = 0.0
+    distraction_count: int = 0
+    completed: bool = False
+
+
+class ReminderEntry(BaseModel):
+    """Alarme, temporizador ou lembrete local persistido no cofre (Fase 4.2)."""
+
+    id: int | None = None
+    kind: Literal["alarm", "timer", "reminder"] = "reminder"
+    title: str = Field(..., min_length=1)
+    trigger_at: str = Field(..., min_length=1)
+    created_at: str = ""
+    status: Literal["pending", "fired", "missed", "cancelled"] = "pending"
+    snooze_count: int = 0
+
+
 class CommandHistoryEntry(BaseModel):
     """Registro de execução e auditoria de comandos no histórico."""
 

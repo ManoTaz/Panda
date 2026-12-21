@@ -137,9 +137,59 @@ def _migration_v2(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_v3(conn: sqlite3.Connection) -> None:
+    """Adiciona tabela de sessões do Modo Foco (Fase 4.1)."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS focus_sessions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            goal TEXT NOT NULL,
+            planned_minutes INTEGER NOT NULL,
+            started_at TEXT NOT NULL,
+            ended_at TEXT NOT NULL,
+            focused_seconds REAL NOT NULL DEFAULT 0.0,
+            distracted_seconds REAL NOT NULL DEFAULT 0.0,
+            distraction_count INTEGER NOT NULL DEFAULT 0,
+            completed INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_focus_sessions_started
+        ON focus_sessions (started_at DESC, id DESC)
+        """
+    )
+
+
+def _migration_v4(conn: sqlite3.Connection) -> None:
+    """Adiciona tabela de alarmes, temporizadores e lembretes locais (Fase 4.2)."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS reminders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            kind TEXT NOT NULL DEFAULT 'reminder',
+            title TEXT NOT NULL,
+            trigger_at TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            snooze_count INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_reminders_status_trigger
+        ON reminders (status, trigger_at ASC)
+        """
+    )
+
+
 MIGRATIONS: list[tuple[int, Callable[[sqlite3.Connection], None]]] = [
     (1, _migration_v1),
     (2, _migration_v2),
+    (3, _migration_v3),
+    (4, _migration_v4),
 ]
 
 
