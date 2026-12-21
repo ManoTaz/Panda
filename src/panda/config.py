@@ -63,6 +63,7 @@ OVERRIDABLE_SETTING_KEYS: tuple[str, ...] = (
     "wake_words",
     "wake_word_whisper_model",
     "context_window_turns",
+    "max_reasoning_steps",
     "confirmation_ttl_seconds",
 )
 
@@ -127,6 +128,7 @@ class PandaConfig(BaseModel):
     wake_words: str = "panda, ei panda, ok panda"
     wake_word_whisper_model: str = "small"
     context_window_turns: int = Field(default=8, ge=1)
+    max_reasoning_steps: int = Field(default=4, ge=1, le=6)
     conversation_timeout_s: int = Field(default=60, ge=10, le=600)
     followup_enabled: bool = True
     followup_timeout_s: float = Field(default=5.0, ge=1.0, le=30.0)

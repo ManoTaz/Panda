@@ -41,6 +41,7 @@ from panda import writing, writing_input, verification
 from panda.audio.wake_word import normalize_phrase
 from panda.config import PandaConfig, load_effective_config
 from panda.core.context import ContextWindow
+from panda.core.multi_step import run_multi_step_interpretation
 from panda.core.task_runner import (
     StepResult,
     TaskPlan,
@@ -1274,7 +1275,28 @@ class PandaOrchestrator:
             if browser_query:
                 interpretation = ExecuteActions(calls=[ToolCall(name="search_web", arguments={"query": browser_query})])
             else:
-                interpretation = interpret_dynamic(self.interpreter, ctx, tools, self._cancelled)
+                _lookup_cache: dict[str, research.SearchResult] = {}
+
+                def _lookup_for_chain(query: str) -> str:
+                    if research.sensitive(query):
+                        return "Consulta recusada: contém dados pessoais ou sensíveis."
+                    endpoint = self.settings_repo.get("searxng_url", research.DEFAULT_URL)
+                    res = research.search(query, endpoint, self.interpreter, self._cancelled, deep=False)
+                    _lookup_cache[query.strip().casefold()] = res
+                    if res.sources:
+                        srcs = "; ".join(f"{t} ({u})" for t, u in res.sources[:3])
+                        return f"{res.answer}\nFontes: {srcs}"
+                    return res.answer
+
+                interpretation = run_multi_step_interpretation(
+                    lambda c, t: interpret_dynamic(self.interpreter, c, t, self._cancelled),
+                    ctx,
+                    tools,
+                    self.registry,
+                    max_steps=getattr(self.config, "max_reasoning_steps", 4),
+                    cancelled=self._cancelled,
+                    lookup_web_fn=_lookup_for_chain,
+                )
         except Exception as exc:
             interpretation = InterpretationError(
                 code="interpreter_exception",
@@ -1409,6 +1431,15 @@ class PandaOrchestrator:
                             speak,
                             transcript=transcript,
                             status="reply",
+                        )
+                    cached_lw = locals().get("_lookup_cache", {}).get(query.casefold())
+                    if cached_lw is not None:
+                        return self._research_reply(
+                            cached_lw.answer,
+                            speak,
+                            transcript=transcript,
+                            status="success",
+                            sources=list(cached_lw.sources),
                         )
                     return self._execute_vision_search(query, transcript, speak)
                 except (ActionNotFoundError, ActionValidationError):

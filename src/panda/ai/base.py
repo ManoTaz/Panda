@@ -36,6 +36,7 @@ class InterpretationContext(BaseModel):
     memories: list[str] = Field(default_factory=list)
     recent_entities: dict[str, Any] = Field(default_factory=dict)
     clarification_history: list[str] = Field(default_factory=list)
+    tool_observations: list[str] = Field(default_factory=list)
 
 
 class ExecuteActions(BaseModel):
