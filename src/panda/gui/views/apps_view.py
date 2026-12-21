@@ -6,6 +6,7 @@ import logging
 import shlex
 
 from PySide6.QtCore import QObject, Qt, QThread, Signal, Slot
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QFileDialog,
@@ -15,6 +16,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -98,7 +100,7 @@ class AppsView(QWidget):
             ["Nome", "Executável", "Apelidos", "Argumentos", "Origem"]
         )
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
@@ -107,6 +109,9 @@ class AppsView(QWidget):
         self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
         self.table.itemSelectionChanged.connect(self._on_selection_changed)
+        self._delete_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Delete), self.table)
+        self._delete_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+        self._delete_shortcut.activated.connect(self.delete_selected)
         root.addWidget(self.table, 1)
 
         # Formulário CRUD
@@ -291,17 +296,63 @@ class AppsView(QWidget):
         self._set_feedback(f"Aplicativo '{saved.name}' salvo com sucesso.", "success")
         return True
 
+    def _selected_app_ids(self) -> list[int]:
+        ids: list[int] = []
+        seen: set[int] = set()
+        sel_model = self.table.selectionModel()
+        if sel_model is not None:
+            for index in sel_model.selectedRows():
+                item = self.table.item(index.row(), 0)
+                if item is None:
+                    continue
+                raw_id = item.data(Qt.ItemDataRole.UserRole)
+                if raw_id is not None:
+                    app_id = int(raw_id)
+                    if app_id not in seen:
+                        seen.add(app_id)
+                        ids.append(app_id)
+        if not ids and self._selected_app_id is not None:
+            ids.append(int(self._selected_app_id))
+        return ids
+
     def delete_selected(self) -> bool:
-        if self._selected_app_id is None:
-            self._set_feedback("Selecione um aplicativo na tabela para excluir.", "warning")
+        app_ids = self._selected_app_ids()
+        if not app_ids:
+            self._set_feedback("Selecione um ou mais aplicativos na tabela para excluir.", "warning")
             return False
-        deleted = self._apps_repo.delete(self._selected_app_id)
-        if deleted:
+
+        count = len(app_ids)
+        prompt = (
+            "Excluir 1 aplicativo selecionado?"
+            if count == 1
+            else f"Excluir {count} aplicativos selecionados?"
+        )
+        reply = QMessageBox.question(
+            self,
+            "Confirmar exclusão",
+            prompt,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return False
+
+        deleted_count = 0
+        for app_id in app_ids:
+            if self._apps_repo.delete(app_id):
+                deleted_count += 1
+
+        if deleted_count > 0:
             self.clear_form()
             self.refresh()
-            self._set_feedback("Aplicativo excluído.", "success")
+            msg = (
+                "Aplicativo excluído."
+                if deleted_count == 1
+                else f"{deleted_count} aplicativos excluídos."
+            )
+            self._set_feedback(msg, "success")
             return True
-        self._set_feedback("Aplicativo não encontrado para exclusão.", "error")
+        self._set_feedback("Nenhum aplicativo encontrado para exclusão.", "error")
         return False
 
     def start_discovery(self) -> None:

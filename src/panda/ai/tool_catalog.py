@@ -23,7 +23,7 @@ _DOMAINS = (
     _domain(
         r"abr\w*|fech\w*|inici\w*|execut\w*|encerr\w*|apps?|aplicativos?|"
         r"programas?|instalados?|cadastr\w*|registr\w*",
-        "open_app close_app register_app list_installed_apps",
+        "open_app close_app register_app list_installed_apps open_and_write_task",
     ),
     _domain(
         r"abr\w*|sites?|paginas?|favorit\w*|internet|web|google|youtube|"

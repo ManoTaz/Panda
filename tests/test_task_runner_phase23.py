@@ -126,6 +126,315 @@ def test_research_and_write_task_registered_in_registry(tmp_path):
         db.close()
 
 
+def test_routing_order_open_and_write_before_writing_input(tmp_path, monkeypatch):
+    """Regressão: com active_target()==None, 'Abre o Ruby e digita boa noite' deve acionar TaskRunner."""
+    from panda import desktop_input
+    from panda.actions.apps import OpenAppArgs
+    from panda.ai.base import CommandInterpreter, DirectReply
+    from panda.config import PandaConfig
+    from panda.core.orchestrator import AssistantState, PandaOrchestrator
+    from panda.core.task_runner import parse_open_and_write_task
+    from panda.registry.registry import FunctionRegistry
+    from panda.registry.schema import ActionResult, SafetyLevel
+    from panda.registry.security import ConfirmationGate
+    from panda.storage.database import DatabaseManager
+    from panda.storage.repositories import (
+        AppsRepo,
+        HistoryRepo,
+        RoutinesRepo,
+        SettingsRepo,
+        SitesRepo,
+    )
+    from panda.tts.base import NullTTSEngine
+
+    p_nota = parse_open_and_write_task("Abre o Ruby e crie uma nova nota pra mim")
+    assert p_nota is not None
+    assert p_nota["target_app"].casefold() == "ruby"
+
+    monkeypatch.setattr(desktop_input, "active_target", lambda: None)
+
+    opened_apps: list[str] = []
+
+    class _DummyInterp(CommandInterpreter):
+        def interpret(self, ctx, tools):
+            return DirectReply(message="não deve cair aqui")
+
+    cfg = PandaConfig(data_dir=tmp_path / "data", db_path=tmp_path / "data" / "panda.db")
+    db = DatabaseManager(cfg.db_path)
+    db.initialize()
+    try:
+        registry = FunctionRegistry()
+        registry.register(
+            name="open_app",
+            description="fake",
+            args_model=OpenAppArgs,
+            handler=lambda args: (opened_apps.append(args.app_name), ActionResult(success=True, message="ok"))[1],
+            safety_level=SafetyLevel.SAFE,
+        )
+        orch = PandaOrchestrator(
+            config=cfg,
+            db=db,
+            settings_repo=SettingsRepo(db),
+            apps_repo=AppsRepo(db),
+            sites_repo=SitesRepo(db),
+            routines_repo=RoutinesRepo(db),
+            history_repo=HistoryRepo(db),
+            registry=registry,
+            confirmation_gate=ConfirmationGate(),
+            interpreter=_DummyInterp(),
+            tts_engine=NullTTSEngine(),
+        )
+        res = orch.process_text("Abre o Ruby e digita boa noite", source="text", speak=False)
+        assert "Deixe a janela de destino em foco" not in res.message
+        assert res.state == AssistantState.AWAITING_CONFIRMATION
+        assert res.confirmation_token is not None and res.confirmation_token.startswith("task:")
+        assert opened_apps == ["Ruby"]
+        assert orch.task_runner.active_task is not None
+    finally:
+        db.close()
+
+
+def test_real_contracts_research_focus_insert_tts_and_creative_write(tmp_path, monkeypatch):
+    """Valida os 6 bugs corrigidos usando os contratos reais de apps, research, writing e writing_input."""
+    from panda import research, writing, writing_input
+    from panda.actions.apps import OpenAppArgs
+    from panda.actions.windows import WindowTargetArgs
+    from panda.ai.base import CommandInterpreter, DirectReply
+    from panda.config import PandaConfig
+    from panda.core.orchestrator import AssistantState, PandaOrchestrator
+    from panda.registry.registry import FunctionRegistry
+    from panda.registry.schema import ActionResult, SafetyLevel
+    from panda.registry.security import ConfirmationGate
+    from panda.storage.database import DatabaseManager
+    from panda.storage.repositories import (
+        AppsRepo,
+        HistoryRepo,
+        RoutinesRepo,
+        SettingsRepo,
+        SitesRepo,
+    )
+
+    focused_calls: list[str] = []
+    opened_calls: list[str] = []
+    spoken_msgs: list[str] = []
+    inserted: list[tuple[writing_input.Target, str]] = []
+    interp_calls: list[str] = []
+
+    class _SpyTTS:
+        def speak(self, text: str) -> None:
+            spoken_msgs.append(text)
+
+    class _SpyInterp(CommandInterpreter):
+        def interpret(self, ctx, tools):
+            interp_calls.append(ctx.user_text)
+            return DirectReply(message="não deveria chamar Ollama")
+
+    # research.search com assinatura REAL retornando SearchResult REAL
+    def _fake_search(query, endpoint, interpreter, cancelled, *, deep=False, links=(), document=""):
+        assert deep is True
+        return research.SearchResult(
+            answer="Godot 4.4 trouxe melhorias de renderização e GDScript.",
+            sources=[("Godot Blog", "https://godotengine.org")],
+        )
+
+    monkeypatch.setattr(research, "search", _fake_search)
+
+    # writing.generate gerando poesia real
+    def _fake_generate(interpreter, req, *, original="", evidence="", revision="", on_chunk, cancelled):
+        return "No brilho da tela, nasce a poesia."
+
+    monkeypatch.setattr(writing, "generate", _fake_generate)
+
+    # writing_input.target() e insert() com tipo REAL Target
+    real_target = writing_input.Target(window=(4321, 99, "Ruby"), focus=111, flutter=True)
+    target_behavior = {"fail": True}
+
+    def _fake_target():
+        if target_behavior["fail"]:
+            raise RuntimeError("Coloque o cursor em um campo de texto.")
+        return real_target
+
+    def _fake_insert(target, text, original=""):
+        assert isinstance(target, writing_input.Target)
+        inserted.append((target, text))
+        return True
+
+    monkeypatch.setattr(writing_input, "target", _fake_target)
+    monkeypatch.setattr(writing_input, "insert", _fake_insert)
+
+    cfg = PandaConfig(data_dir=tmp_path / "data", db_path=tmp_path / "data" / "panda.db")
+    db = DatabaseManager(cfg.db_path)
+    db.initialize()
+    try:
+        registry = FunctionRegistry()
+        registry.register(
+            name="focus_window",
+            description="fake focus",
+            args_model=WindowTargetArgs,
+            handler=lambda args: (focused_calls.append(args.app_name), ActionResult(success=False, message="não aberto"))[1],
+            safety_level=SafetyLevel.SAFE,
+        )
+        registry.register(
+            name="open_app",
+            description="fake open",
+            args_model=OpenAppArgs,
+            handler=lambda args: (opened_calls.append(args.app_name), ActionResult(success=True, message="aberto"))[1],
+            safety_level=SafetyLevel.SAFE,
+        )
+        orch = PandaOrchestrator(
+            config=cfg,
+            db=db,
+            settings_repo=SettingsRepo(db),
+            apps_repo=AppsRepo(db),
+            sites_repo=SitesRepo(db),
+            routines_repo=RoutinesRepo(db),
+            history_repo=HistoryRepo(db),
+            registry=registry,
+            confirmation_gate=ConfirmationGate(),
+            interpreter=_SpyInterp(),
+            tts_engine=_SpyTTS(),
+        )
+
+        # A) Pesquisa + escrita -> usa focus_window(app_name) -> open_app(app_name) -> TTS curto -> pausa se target() falhar
+        r1 = orch.process_text(
+            "Pesquise as novidades do Godot, abra o Ruby e escreva um resumo organizado.",
+            source="voice",
+            speak=True,
+        )
+        assert r1.state == AssistantState.AWAITING_CONFIRMATION
+        assert r1.confirmation_token is not None and r1.confirmation_token.startswith("task:")
+        assert focused_calls == ["Ruby"]
+        assert opened_calls == ["Ruby"]
+        assert "Godot 4.4" in r1.message
+        # TTS da prévia é curto (não recita o rascunho inteiro)
+        assert "Godot 4.4" not in spoken_msgs[-1]
+        assert "Posso inserir?" in spoken_msgs[-1]
+
+        # Fala desconexa enquanto pausado NÃO vaza para o Ollama
+        r_hold = orch.process_text("talvez depois eu veja isso", source="voice", speak=False)
+        assert r_hold.state == AssistantState.AWAITING_CONFIRMATION
+        assert interp_calls == []
+
+        # Se writing_input.target() lançar RuntimeError ao confirmar, pausa pedindo foco (não quebra)
+        r_need_cursor = orch.process_text("Sim, pode inserir", source="voice", speak=False)
+        assert r_need_cursor.state == AssistantState.AWAITING_CONFIRMATION
+        assert inserted == []
+
+        # Usuário coloca o cursor e clica no botão "Inserir" (confirm_pending("task:..."))
+        target_behavior["fail"] = False
+        r_done = orch.confirm_pending(r_need_cursor.confirmation_token, approved=True, speak=False)
+        assert r_done.verification == "verified"
+        assert len(inserted) == 1
+        assert isinstance(inserted[0][0], writing_input.Target)
+
+        # B) "Abre o Ruby e escreva uma poesia" gera texto via writing.generate (não cola literal)
+        r_poem = orch.process_text("Abre o Ruby e escreva uma poesia", source="voice", speak=False)
+        assert r_poem.state == AssistantState.AWAITING_CONFIRMATION
+        assert "No brilho da tela, nasce a poesia." in r_poem.message
+        assert orch.confirm_pending(r_poem.confirmation_token, approved=False, speak=False).status == "cancelled"
+    finally:
+        db.close()
+
+
+def test_open_and_write_task_parser_flow_and_registry(tmp_path):
+    from panda.actions.core_actions import register_core_actions
+    from panda.config import PandaConfig
+    from panda.core.task_runner import build_open_and_write_plan, parse_open_and_write_task
+    from panda.registry.registry import FunctionRegistry
+    from panda.registry.schema import ActionDependencies
+    from panda.registry.security import ConfirmationGate
+    from panda.storage.database import DatabaseManager
+    from panda.storage.repositories import (
+        AppsRepo,
+        HistoryRepo,
+        RoutinesRepo,
+        SettingsRepo,
+        SitesRepo,
+    )
+
+    # 1. Parser: "Abre o Ruby e digita boa noite"
+    p1 = parse_open_and_write_task("Abre o Ruby e digita boa noite")
+    assert p1 is not None
+    assert p1["target_app"].casefold() == "ruby"
+    assert p1["text"] == "boa noite"
+
+    # 2. Parser: "Vai no Ruby e digita boa noite na minha nota do Godot"
+    p2 = parse_open_and_write_task("Vai no Ruby e digita boa noite na minha nota do Godot")
+    assert p2 is not None
+    assert p2["target_app"].casefold() == "ruby"
+    assert p2["text"] == "boa noite"
+
+    # Não deve capturar pedidos de pesquisa
+    assert parse_open_and_write_task("Pesquise Godot e abra o Ruby e escreva um resumo") is None
+
+    # 3. Fluxo completo: abrir/focar -> prévia/confirmação -> inserção única
+    insert_calls = 0
+    runner = TaskRunner(uia_observer=lambda: _win(hwnd=400, process_name="ruby.exe", value_preview="boa noite"))
+    runner.register_handler(
+        "open_or_focus_app",
+        lambda p, s: (p.shared_data.setdefault("target_hwnd", 400), StepResult(output="ruby"))[1],
+    )
+    runner.register_handler(
+        "confirm_preview",
+        lambda p, s: StepResult(
+            verification=VerificationStatus.WAITING,
+            message=f"Prévia: {p.shared_data['draft_text']}",
+            pause=True,
+            pause_reason="Aguardando confirmação.",
+        ),
+    )
+
+    def _insert(p, s):
+        nonlocal insert_calls
+        insert_calls += 1
+        return StepResult(verification=VerificationStatus.VERIFIED, message="Inserido.")
+
+    runner.register_handler("insert_text", _insert)
+
+    plan = build_open_and_write_plan(
+        goal="Abre o Ruby e digita boa noite",
+        target_app=p1["target_app"],
+        draft_text=p1["text"],
+    )
+    r1 = runner.start(plan)
+    assert r1.task_status == TaskStatus.PAUSED
+    assert insert_calls == 0
+
+    r2 = runner.resume(approved=True)
+    assert r2.task_status == TaskStatus.COMPLETED
+    assert r2.verification == VerificationStatus.VERIFIED
+    assert insert_calls == 1
+
+    # 4. Ação registrada no FunctionRegistry
+    cfg = PandaConfig(data_dir=tmp_path / "data", db_path=tmp_path / "data" / "panda.db")
+    db = DatabaseManager(cfg.db_path)
+    db.initialize()
+    try:
+        registry = FunctionRegistry()
+        deps = ActionDependencies(
+            config=cfg,
+            db=db,
+            settings_repo=SettingsRepo(db),
+            apps_repo=AppsRepo(db),
+            sites_repo=SitesRepo(db),
+            routines_repo=RoutinesRepo(db),
+            history_repo=HistoryRepo(db),
+            registry=registry,
+            confirmation_gate=ConfirmationGate(),
+        )
+        register_core_actions(registry, deps)
+        assert "open_and_write_task" in registry
+        spec, validated = registry.validate_call(
+            "open_and_write_task",
+            {"target_app": "Ruby", "text": "boa noite"},
+        )
+        res = spec.handler(validated)
+        assert res.success is True
+        assert res.data["open_and_write_task"] == {"target_app": "Ruby", "text": "boa noite"}
+    finally:
+        db.close()
+
+
 def test_e2e_composite_task_verified_and_inconclusive_no_duplicate():
     for scenario in ("native_verified", "ruby_inconclusive"):
         insert_calls = 0

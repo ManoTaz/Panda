@@ -43,8 +43,10 @@ from panda.core.task_runner import (
     TaskRunResult,
     TaskStatus,
     TaskStep,
+    build_open_and_write_plan,
     build_research_write_plan,
     parse_composite_task,
+    parse_open_and_write_task,
 )
 from panda.registry.registry import FunctionRegistry
 from panda.registry.schema import (
@@ -907,16 +909,34 @@ class PandaOrchestrator:
                     self.task_runner.uia_observer = self.uia_observer
                     task_res = self.task_runner.resume()
                     return self._task_run_to_result(task_res, transcript, speak)
-                if mode in {"nao", "nao obrigado", "nao obrigada", "descartar", "cancelar"}:
+                if self.confirmation_gate.is_negative_ptbr(cleaned) or mode in {
+                    "nao", "nao obrigado", "nao obrigada", "descartar", "cancelar",
+                }:
                     task_res = self.task_runner.resume(approved=False)
                     return self._task_run_to_result(task_res, transcript, speak)
-                if mode in {
+                if self.confirmation_gate.is_affirmative_ptbr(cleaned) or mode in {
                     "continuar", "pode continuar", "ja foquei", "sim", "pode inserir",
-                    "confirmar", "pode escrever", "pode colocar",
+                    "sim pode inserir", "confirmar", "pode escrever", "pode colocar",
+                    "claro", "pode",
                 }:
                     self.task_runner.uia_observer = self.uia_observer
                     task_res = self.task_runner.resume(approved=True)
                     return self._task_run_to_result(task_res, transcript, speak)
+                # Nunca vazar para o Ollama enquanto a tarefa estiver pausada aguardando confirmação.
+                active_plan = self.task_runner.active_task
+                reminder = "Ainda estou aguardando sua confirmação para inserir. Diga 'sim' para inserir ou 'cancelar'."
+                self._set_state(AssistantState.AWAITING_CONFIRMATION)
+                self._speak_safely(reminder, speak=speak)
+                return PipelineResult(
+                    state=AssistantState.AWAITING_CONFIRMATION,
+                    status="awaiting_confirmation",
+                    transcript=transcript,
+                    message=reminder,
+                    confirmation_token=f"task:{active_plan.task_id}",
+                    confirmation_prompt=active_plan.pause_reason or reminder,
+                    confirmation_label="Inserir",
+                    verification=verification.VerificationStatus.WAITING.value,
+                )
 
         # 1. Handle expired confirmation if any
         expired = self.confirmation_gate.pop_expired()
@@ -1019,6 +1039,14 @@ class PandaOrchestrator:
                 result = self._research_reply(message, speak, transcript=transcript)
                 result.verification = outcome
                 return result
+            # Fase 2.3 — Tarefas compostas (antes de writing/desktop_input que exigem janela já focada)
+            if self.task_runner.active_task is None:
+                composite = parse_composite_task(cleaned)
+                if composite is not None:
+                    return self._run_composite_task(composite, cleaned, transcript, speak)
+                open_write = parse_open_and_write_task(cleaned)
+                if open_write is not None:
+                    return self._run_open_and_write_task(open_write, cleaned, transcript, speak)
             composition = writing.parse_request(command)
             if composition:
                 return self._write(composition, source, transcript, speak)
@@ -1115,11 +1143,6 @@ class PandaOrchestrator:
                                           message=answer.message, transcript=transcript)
                 finally:
                     self._set_state(AssistantState.IDLE)
-
-        # Fase 2.3 — Pedido composto: pesquise X, abra Y e escreva Z
-        composite = parse_composite_task(cleaned)
-        if composite is not None and self.task_runner.active_task is None:
-            return self._run_composite_task(composite, cleaned, transcript, speak)
 
         # 3. Handle pending clarification
         clarification_notes: list[str] = []
@@ -1274,6 +1297,19 @@ class PandaOrchestrator:
                         "writing_prompt": validated_rw.writing_prompt,
                     }
                     return self._run_composite_task(parsed_rw, raw_input_for_history, transcript, speak)
+                except (ActionNotFoundError, ActionValidationError):
+                    pass
+            if interpretation.calls and interpretation.calls[0].name == "open_and_write_task":
+                try:
+                    _spec, validated_ow = self.registry.validate_call(
+                        "open_and_write_task",
+                        interpretation.calls[0].arguments,
+                    )
+                    parsed_ow = {
+                        "target_app": validated_ow.target_app,
+                        "text": validated_ow.text,
+                    }
+                    return self._run_open_and_write_task(parsed_ow, raw_input_for_history, transcript, speak)
                 except (ActionNotFoundError, ActionValidationError):
                     pass
             if not interpretation.calls:
@@ -1560,13 +1596,24 @@ class PandaOrchestrator:
         speak: bool,
     ) -> PipelineResult:
         if task_res.task_status == TaskStatus.PAUSED:
+            active_plan = self.task_runner.active_task
+            token = f"task:{active_plan.task_id}" if active_plan is not None else None
+            target_app = str(task_res.shared_data.get("target_app") or "editor")
+            if active_plan is not None and (
+                0 <= active_plan.current_index < len(active_plan.steps)
+                and active_plan.steps[active_plan.current_index].kind == "confirm_preview"
+            ):
+                spoken_msg = f"Preparei a prévia para inserir no {target_app}. Posso inserir?"
+            else:
+                spoken_msg = task_res.pause_reason or task_res.message
             self._set_state(AssistantState.AWAITING_CONFIRMATION)
-            self._speak_safely(task_res.message, speak=speak)
+            self._speak_safely(spoken_msg, speak=speak)
             return PipelineResult(
                 state=AssistantState.AWAITING_CONFIRMATION,
                 status="awaiting_confirmation",
                 transcript=transcript,
                 message=task_res.message,
+                confirmation_token=token,
                 confirmation_prompt=task_res.pause_reason or task_res.message,
                 confirmation_label="Inserir",
                 verification=task_res.verification.value,
@@ -1577,6 +1624,93 @@ class PandaOrchestrator:
         res = self._research_reply(task_res.message, speak, transcript=transcript, status=status)
         res.verification = task_res.verification.value
         return res
+
+    def _task_focus_or_open_app(self, plan: TaskPlan, step: TaskStep) -> StepResult:
+        target_app = str(step.params.get("target_app") or plan.shared_data.get("target_app") or "")
+        focused = False
+        if "focus_window" in self.registry:
+            try:
+                spec, validated = self.registry.validate_call("focus_window", {"app_name": target_app})
+                res = spec.handler(validated)
+                focused = bool(getattr(res, "success", False))
+            except Exception as exc:
+                logger.warning("Falha ao focar janela '%s': %s", target_app, exc)
+        if not focused and "open_app" in self.registry:
+            try:
+                spec, validated = self.registry.validate_call("open_app", {"app_name": target_app})
+                res = spec.handler(validated)
+                if not getattr(res, "success", False):
+                    logger.warning("open_app('%s') retornou falha: %s", target_app, getattr(res, "message", ""))
+            except Exception as exc:
+                logger.warning("Falha ao abrir aplicativo '%s': %s", target_app, exc)
+        if callable(self.uia_observer):
+            attempts = 5 if not focused else 1
+            for attempt in range(attempts):
+                ready = verification.verify_window_ready(
+                    self.uia_observer,
+                    expected_process=target_app,
+                )
+                if ready.status == verification.VerificationStatus.VERIFIED:
+                    try:
+                        snap = self.uia_observer()
+                        plan.shared_data["target_hwnd"] = snap.hwnd
+                    except Exception as exc:
+                        logger.warning("Falha ao ler hwnd via UIA para '%s': %s", target_app, exc)
+                    break
+                if attempt + 1 < attempts:
+                    time.sleep(0.3)
+        return StepResult(output=target_app, message=f"Aplicativo alvo pronto: {target_app}.")
+
+    def _task_insert_text(self, plan: TaskPlan, _step: TaskStep) -> StepResult:
+        draft = str(plan.shared_data.get("draft_text") or "")
+        target = plan.shared_data.get("target_descriptor")
+        if target is None:
+            try:
+                target = writing_input.target()
+            except RuntimeError as exc:
+                return StepResult(
+                    verification=verification.VerificationStatus.WAITING,
+                    message=f"{exc} Coloque o cursor no campo do editor e diga 'continuar'.",
+                    pause=True,
+                    pause_reason=str(exc),
+                )
+        try:
+            verified = writing_input.insert(target, draft, original="")
+        except RuntimeError as exc:
+            return StepResult(
+                verification=verification.VerificationStatus.WAITING,
+                message=f"{exc} Coloque o cursor no campo do editor e diga 'continuar'.",
+                pause=True,
+                pause_reason=str(exc),
+            )
+        if verified is True:
+            return StepResult(
+                verification=verification.VerificationStatus.VERIFIED,
+                output=True,
+                message="Texto inserido e conferido no editor.",
+            )
+        if callable(self.uia_observer):
+            if hasattr(target, "window") and target.window:
+                expected_hwnd: int | None = int(target.window[0])
+            elif isinstance(target, (tuple, list)) and target:
+                expected_hwnd = int(target[0])
+            else:
+                expected_hwnd = None
+            check = verification.verify_text_insertion(
+                draft,
+                self.uia_observer,
+                expected_hwnd=expected_hwnd,
+            )
+            return StepResult(
+                verification=check.status,
+                output=verified,
+                message=check.message,
+            )
+        return StepResult(
+            verification=verification.VerificationStatus.SENT,
+            output=verified,
+            message="Enviei o texto ao editor. Confira o resultado.",
+        )
 
     def _run_composite_task(
         self,
@@ -1596,18 +1730,43 @@ class PandaOrchestrator:
                     failed=True,
                 )
             endpoint = self.settings_repo.get("searxng_url", research.DEFAULT_URL)
-            result = research.search(query, endpoint)
-            summary = "\n".join(
-                f"- {item.title}: {item.snippet}" for item in result.results[:5]
-            )
-            plan.shared_data["research_summary"] = summary
-            plan.shared_data["sources"] = [(item.title, item.url) for item in result.results[:5]]
-            return StepResult(output=summary, message="Pesquisa concluída.")
+            try:
+                result = research.search(
+                    query,
+                    endpoint,
+                    self.interpreter,
+                    self._cancelled,
+                    deep=True,
+                )
+            except (research.SearchFailure, RuntimeError) as exc:
+                return StepResult(
+                    verification=verification.VerificationStatus.FAILED,
+                    message=str(exc),
+                    failed=True,
+                )
+            plan.shared_data["research_summary"] = result.answer
+            plan.shared_data["sources"] = list(result.sources)
+            return StepResult(output=result.answer, message="Pesquisa concluída.")
 
         def _handle_prepare_text(plan: TaskPlan, step: TaskStep) -> StepResult:
             summary = str(plan.shared_data.get("research_summary") or "")
             query = str(plan.shared_data.get("query") or "")
+            writing_prompt = str(step.params.get("writing_prompt") or f"Escreva um resumo organizado sobre {query}")
             draft = f"Resumo — {query}\n\n{summary}" if summary else f"Resumo sobre {query}."
+            if summary and isinstance(self.interpreter, OllamaInterpreter) and self.interpreter.is_local():
+                try:
+                    req = writing.WritingRequest(instruction=writing_prompt, query=query)
+                    generated = writing.generate(
+                        self.interpreter,
+                        req,
+                        evidence=summary,
+                        on_chunk=lambda chunk: None,
+                        cancelled=self._cancelled,
+                    )
+                    if generated and generated.strip():
+                        draft = generated.strip()
+                except Exception as exc:
+                    logger.warning("Fallback para resumo bruto da pesquisa ao preparar texto: %s", exc)
             plan.shared_data["draft_text"] = draft
             if self.on_writing_preview:
                 try:
@@ -1616,35 +1775,7 @@ class PandaOrchestrator:
                     pass
             return StepResult(output=draft, message="Prévia preparada.")
 
-        def _handle_open_or_focus(plan: TaskPlan, step: TaskStep) -> StepResult:
-            target_app = str(step.params.get("target_app") or plan.shared_data.get("target_app") or "")
-            if "open_app" in self.registry:
-                try:
-                    spec, validated = self.registry.validate_call("open_app", {"name": target_app})
-                    spec.handler(validated)
-                except Exception:
-                    pass
-            if callable(self.uia_observer):
-                ready = verification.verify_window_ready(
-                    self.uia_observer,
-                    expected_process=target_app,
-                )
-                if ready.status == verification.VerificationStatus.VERIFIED:
-                    try:
-                        snap = self.uia_observer()
-                        plan.shared_data["target_hwnd"] = snap.hwnd
-                    except Exception:
-                        pass
-                else:
-                    return StepResult(
-                        verification=ready.status,
-                        message=ready.message,
-                        pause=True,
-                        pause_reason=ready.message,
-                    )
-            return StepResult(output=target_app, message=f"Aplicativo alvo pronto: {target_app}.")
-
-        def _handle_confirm_preview(plan: TaskPlan, step: TaskStep) -> StepResult:
+        def _handle_confirm_preview(plan: TaskPlan, _step: TaskStep) -> StepResult:
             draft = str(plan.shared_data.get("draft_text") or "")
             target_app = str(plan.shared_data.get("target_app") or "editor")
             msg = f"Preparei a prévia para inserir no {target_app}:\n\n{draft}\n\nPosso inserir?"
@@ -1655,47 +1786,79 @@ class PandaOrchestrator:
                 pause_reason="Aguardando confirmação da prévia.",
             )
 
-        def _handle_insert_text(plan: TaskPlan, step: TaskStep) -> StepResult:
-            draft = str(plan.shared_data.get("draft_text") or "")
-            target = plan.shared_data.get("target_descriptor")
-            if target is None:
-                target = desktop_input.active_target()
-            verified = writing_input.insert(target, draft, original="")
-            if verified is True:
-                return StepResult(
-                    verification=verification.VerificationStatus.VERIFIED,
-                    output=True,
-                    message="Texto inserido e conferido no editor.",
-                )
-            if callable(self.uia_observer):
-                expected_hwnd = int(target[0]) if target else None
-                check = verification.verify_text_insertion(
-                    draft,
-                    self.uia_observer,
-                    expected_hwnd=expected_hwnd,
-                )
-                return StepResult(
-                    verification=check.status,
-                    output=verified,
-                    message=check.message,
-                )
-            return StepResult(
-                verification=verification.VerificationStatus.SENT,
-                output=verified,
-                message="Enviei o texto ao editor. Confira o resultado.",
-            )
-
         self.task_runner.register_handler("research", _handle_research)
         self.task_runner.register_handler("prepare_text", _handle_prepare_text)
-        self.task_runner.register_handler("open_or_focus_app", _handle_open_or_focus)
+        self.task_runner.register_handler("open_or_focus_app", self._task_focus_or_open_app)
         self.task_runner.register_handler("confirm_preview", _handle_confirm_preview)
-        self.task_runner.register_handler("insert_text", _handle_insert_text)
+        self.task_runner.register_handler("insert_text", self._task_insert_text)
 
         plan = build_research_write_plan(
             goal=goal,
             query=composite["query"],
             target_app=composite["target_app"],
             writing_prompt=composite["writing_prompt"],
+        )
+        task_res = self.task_runner.start(plan)
+        return self._task_run_to_result(task_res, transcript, speak)
+
+    def _run_open_and_write_task(
+        self,
+        parsed: dict[str, str],
+        goal: str,
+        transcript: str | None,
+        speak: bool,
+    ) -> PipelineResult:
+        self.task_runner.uia_observer = self.uia_observer
+        raw_text = parsed["text"]
+        draft_text = raw_text
+
+        # Bug 6: distinguir digitação literal vs. pedido de criação (ex.: "escreva uma poesia")
+        is_literal = bool(
+            re.search(r"\b(?:digit[ae]|coloqu[ea]|coloca|anot[ea]|inser[ea])\b", goal, re.IGNORECASE)
+        )
+        req = None if is_literal else writing.parse_request(goal)
+        if req is None and not is_literal:
+            req = writing.parse_request(f"escreva {raw_text}")
+        if req is not None:
+            try:
+                draft_text = writing.generate(
+                    self.interpreter,
+                    req,
+                    on_chunk=lambda chunk: None,
+                    cancelled=self._cancelled,
+                ).strip()
+            except Exception as exc:
+                return self._research_reply(
+                    f"Não consegui gerar o texto antes de abrir o {parsed['target_app']}: {exc}",
+                    speak,
+                    transcript=transcript,
+                    status="execution_error",
+                )
+
+        def _handle_confirm_preview(plan: TaskPlan, _step: TaskStep) -> StepResult:
+            draft = str(plan.shared_data.get("draft_text") or "")
+            target_app = str(plan.shared_data.get("target_app") or "editor")
+            if self.on_writing_preview:
+                try:
+                    self.on_writing_preview(draft)
+                except Exception:
+                    pass
+            msg = f"Preparei a prévia para inserir no {target_app}:\n\n{draft}\n\nPosso inserir?"
+            return StepResult(
+                verification=verification.VerificationStatus.WAITING,
+                message=msg,
+                pause=True,
+                pause_reason="Aguardando confirmação da prévia.",
+            )
+
+        self.task_runner.register_handler("open_or_focus_app", self._task_focus_or_open_app)
+        self.task_runner.register_handler("confirm_preview", _handle_confirm_preview)
+        self.task_runner.register_handler("insert_text", self._task_insert_text)
+
+        plan = build_open_and_write_plan(
+            goal=goal,
+            target_app=parsed["target_app"],
+            draft_text=draft_text,
         )
         task_res = self.task_runner.start(plan)
         return self._task_run_to_result(task_res, transcript, speak)
@@ -1708,6 +1871,16 @@ class PandaOrchestrator:
         speak: bool = True,
     ) -> PipelineResult:
         """Approve or reject a pending confirmation identified by `token`."""
+        if token.startswith("task:"):
+            active_plan = self.task_runner.active_task
+            expected_token = f"task:{active_plan.task_id}" if active_plan is not None else None
+            if active_plan is None or active_plan.status != TaskStatus.PAUSED or token != expected_token:
+                msg = "Não há tarefa pausada correspondente a esta confirmação."
+                self._set_state(AssistantState.IDLE)
+                return PipelineResult(state=AssistantState.IDLE, status="cancelled", message=msg)
+            self.task_runner.uia_observer = self.uia_observer
+            task_res = self.task_runner.resume(approved=approved)
+            return self._task_run_to_result(task_res, None, speak)
         expired = self.confirmation_gate.pop_expired()
         if expired is not None:
             self._pending_exec_meta.pop(expired.token, None)

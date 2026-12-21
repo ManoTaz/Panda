@@ -63,6 +63,14 @@ class ResearchAndWriteTaskArgs(BaseModel):
     )
 
 
+class OpenAndWriteTaskArgs(BaseModel):
+    """Arguments for `open_and_write_task`."""
+
+    model_config = ConfigDict(extra="forbid")
+    target_app: str = Field(..., min_length=1, description="Aplicativo a abrir/focar (ex.: Ruby, Bloco de Notas).")
+    text: str = Field(..., min_length=1, description="Texto a ser digitado/escrito após prévia e confirmação.")
+
+
 def register_core_actions(registry: FunctionRegistry, deps: ActionDependencies) -> None:
     """Register built-in safe core actions."""
 
@@ -170,6 +178,18 @@ def register_core_actions(registry: FunctionRegistry, deps: ActionDependencies) 
         category="core",
     )
 
+    def open_and_write_task(args: OpenAndWriteTaskArgs) -> ActionResult:
+        return ActionResult(
+            success=True,
+            message=f"Tarefa preparada: abrir/focar '{args.target_app}' e inserir texto após confirmação.",
+            data={
+                "open_and_write_task": {
+                    "target_app": args.target_app.strip(),
+                    "text": args.text.strip(),
+                }
+            },
+        )
+
     registry.register(
         name="research_and_write_task",
         description=(
@@ -178,6 +198,19 @@ def register_core_actions(registry: FunctionRegistry, deps: ActionDependencies) 
         ),
         args_model=ResearchAndWriteTaskArgs,
         handler=research_and_write_task,
+        safety_level=SafetyLevel.SAFE,
+        requires_confirmation=False,
+        category="core",
+    )
+
+    registry.register(
+        name="open_and_write_task",
+        description=(
+            "Abre ou foca um aplicativo (ex.: Ruby, Bloco de Notas), mostra a prévia do texto "
+            "para confirmação e insere o texto uma única vez sem pesquisar na web."
+        ),
+        args_model=OpenAndWriteTaskArgs,
+        handler=open_and_write_task,
         safety_level=SafetyLevel.SAFE,
         requires_confirmation=False,
         category="core",

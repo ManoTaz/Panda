@@ -28,6 +28,7 @@ from panda.core.orchestrator import (
     PromptFollowupCapture,
     QuestionCapture,
 )
+from panda.core.task_runner import TaskStatus
 from panda.gui.floating_avatar import FloatingAvatarWidget
 from panda.gui.hotkey import GlobalHotkeyManager
 from panda.gui.theme import build_app_stylesheet, create_panda_icon
@@ -424,10 +425,20 @@ class MainWindow(QMainWindow):
             if request is None:
                 return
             if request.confirmation_token:
-                pending = self.orchestrator.confirmation_gate.get_active()
-                if pending is None or pending.token != request.confirmation_token:
-                    self._sync_conversation()
-                    return
+                if request.confirmation_token.startswith("task:"):
+                    active_task = self.orchestrator.task_runner.active_task
+                    if (
+                        active_task is None
+                        or active_task.status != TaskStatus.PAUSED
+                        or f"task:{active_task.task_id}" != request.confirmation_token
+                    ):
+                        self._sync_conversation()
+                        return
+                else:
+                    pending = self.orchestrator.confirmation_gate.get_active()
+                    if pending is None or pending.token != request.confirmation_token:
+                        self._sync_conversation()
+                        return
             if request.expects_reply and not request.retry_listening:
                 self._question_count += 1
                 self._followup_capture = QuestionCapture()

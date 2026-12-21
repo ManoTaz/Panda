@@ -36,6 +36,9 @@ def main(data_dir: Path | None = None, *, choose: bool = False) -> int:
     if data_dir is None:
         return 0
     orchestrator, db = build_orchestrator(data_dir=data_dir)
+    from panda.services.ui_automation import inspect_active_window
+
+    orchestrator.uia_observer = inspect_active_window
     from panda.services.ollama_launcher import ensure_ollama_running_async
 
     ensure_ollama_running_async(

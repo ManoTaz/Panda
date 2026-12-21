@@ -241,6 +241,34 @@ def register_apps_actions(
                     error_code="executable_not_found",
                 )
 
+        # Se já houver janela aberta correspondente, traz para o foco sem abrir nova instância.
+        wm = getattr(deps, "window_manager", None)
+        if wm is not None:
+            try:
+                from panda.actions.windows import _find_matching_window
+
+                open_windows = wm.list_windows(exclude_pid=os.getpid())
+                existing = _find_matching_window(open_windows, resolved_name, deps) or (
+                    _find_matching_window(open_windows, query, deps)
+                    if query.casefold() != resolved_name.casefold()
+                    else None
+                )
+                if existing is not None and wm.focus_window(existing.hwnd):
+                    return ActionResult(
+                        success=True,
+                        verified=True,
+                        message=f"'{resolved_name}' já estava aberto — trouxe para o foco.",
+                        data={
+                            "app_name": resolved_name,
+                            "hwnd": existing.hwnd,
+                            "already_open": True,
+                            "executable_path": str(target_path),
+                        },
+                        context_updates={"last_app": resolved_name},
+                    )
+            except Exception:
+                pass
+
         process = None
         try:
             if target_path.suffix.lower() == ".lnk":

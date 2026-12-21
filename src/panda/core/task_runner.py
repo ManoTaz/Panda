@@ -128,6 +128,83 @@ def parse_composite_task(text: str) -> dict[str, str] | None:
     }
 
 
+_OPEN_AND_WRITE_RE = re.compile(
+    rf"^{_PREFIX_RE}"
+    r"(?:(?:abr[ae]r?|inici[ae]r?)\s+(?:o\s+|a\s+)?|(?:vai|v[áa]|foc[ae]|foqu[ea]|entr[ae])\s+(?:no|na|em)\s+(?:o\s+|a\s+)?)"
+    r"(?P<target>[\w .-]+?)"
+    rf"{_CONNECTOR_RE}(?:digit[ae]|escrev[ae]|cri[ae]|fa[çc]a|faz|coloqu[ea]|coloca|anot[ea]|inser[ea])\s+(?:o\s+texto\s+)?"
+    r"(?P<text>.+?)[.!?]*$",
+    re.IGNORECASE,
+)
+
+_TRAILING_LOCATION_RE = re.compile(
+    r"\s+(?:na|no)\s+(?:minha|meu)\s+(?:nota|documento|arquivo|editor|rascunho)(?:\s+.+)?$",
+    re.IGNORECASE,
+)
+
+
+def parse_open_and_write_task(text: str) -> dict[str, str] | None:
+    """Detecta pedido composto sem pesquisa: 'abre/vai no <app> e digita/escreve <texto>'."""
+    cleaned = " ".join((text or "").strip().split())
+    if not cleaned:
+        return None
+    # Não confundir com pedido que também pede pesquisa.
+    if re.match(rf"^{_PREFIX_RE}(?:pesquis|busqu)", cleaned, re.IGNORECASE):
+        return None
+    match = _OPEN_AND_WRITE_RE.match(cleaned)
+    if not match:
+        return None
+    target = match.group("target").strip(" ,.")
+    raw_text = match.group("text").strip().strip('"“”')
+    stripped = _TRAILING_LOCATION_RE.sub("", raw_text).strip().strip('"“”')
+    draft_text = stripped if stripped else raw_text
+    if not target or not draft_text:
+        return None
+    return {
+        "target_app": target,
+        "text": draft_text,
+    }
+
+
+def build_open_and_write_plan(
+    *,
+    goal: str,
+    target_app: str,
+    draft_text: str,
+) -> TaskPlan:
+    """Cria o `TaskPlan` de 3 etapas: abrir/focar -> prévia/confirmação -> inserir uma vez."""
+    task_id = uuid.uuid4().hex[:12]
+    steps = [
+        TaskStep(
+            step_id="open_or_focus_app",
+            kind="open_or_focus_app",
+            description=f"Abrir ou focar {target_app}",
+            params={"target_app": target_app},
+        ),
+        TaskStep(
+            step_id="confirm_preview",
+            kind="confirm_preview",
+            description="Exibir prévia e aguardar confirmação antes de inserir",
+            params={},
+        ),
+        TaskStep(
+            step_id="insert_text",
+            kind="insert_text",
+            description="Inserir o texto preparado no editor confirmado (uma única vez)",
+            params={},
+        ),
+    ]
+    return TaskPlan(
+        task_id=task_id,
+        goal=goal,
+        steps=steps,
+        shared_data={
+            "target_app": target_app,
+            "draft_text": draft_text,
+        },
+    )
+
+
 def build_research_write_plan(
     *,
     goal: str,
@@ -499,6 +576,8 @@ __all__ = [
     "TaskStatus",
     "TaskStep",
     "build_app_macro_plan",
+    "build_open_and_write_plan",
     "build_research_write_plan",
     "parse_composite_task",
+    "parse_open_and_write_task",
 ]
