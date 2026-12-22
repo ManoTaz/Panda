@@ -98,3 +98,4 @@ class ActionDependencies:
     ui_action_service: Any | None = None
     focus_service: Any | None = None
     reminders_service: Any | None = None
+    on_free_vram: Callable[[], str] | None = None

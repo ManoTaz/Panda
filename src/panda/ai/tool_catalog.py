@@ -44,13 +44,17 @@ _DOMAINS = (
         "list_open_windows move_window_to_monitor set_primary_monitor",
     ),
     _domain(
-        r"arquivos?|pastas?|diretorios?|downloads?|documentos?|caminho|"
+        r"o que tem em|arquivos?|pastas?|diretorios?|downloads?|documentos?|caminho|"
         r"recentes?|subpastas?|[a-z]:[\\/]|abr\w*",
         "list_folder find_recent_files open_path",
     ),
     _domain(
         r"executaveis|executavel|exe|localiz\w*|encontr\w*|onde|caminho|instalad\w*",
         "find_executable",
+    ),
+    _domain(
+        r"vram|placa de video|gpu|libera\w* memoria|liberar memoria|modo leve|modo jogo",
+        "free_vram",
     ),
     _domain(
         r"cpu|gpu|v?ram|memoria|discos?|hd|ssd|espaco|processos?|uptime|ip|bateria|"
@@ -102,7 +106,7 @@ _DOMAINS = (
     _domain(r"rotinas?", "run_routine list_routines"),
     _domain(r"prints?|screenshot\w*|captur\w*|foto da tela", "take_screenshot"),
     _domain(r"horas?|horario|data|que dia|dia da semana", "get_datetime"),
-    _domain(r"quem (?:e voce|voce e)|seu nome|assistente|sua versao", "get_assistant_info"),
+    _domain(r"sobre o panda|quem (?:e voce|voce e)|seu nome|assistente|sua versao", "get_assistant_info"),
 )
 _KNOWN = frozenset().union(*(names for _, names in _DOMAINS))
 _CHAT = re.compile(r"(?:oi|ola|bom dia|boa tarde|boa noite|tudo bem|como voce esta|obrigad[oa])")
@@ -115,16 +119,12 @@ def _normalize(text: str) -> str:
 
 
 def select_tools(text: str, tools: list[dict]) -> list[dict]:
-    """Union domains across requests, falling back if any clause is uncertain.
-
-    The caller applies access restrictions first. Unknown extension tools stay
-    visible until a routing rule is added for them.
-    """
+    """Prioritize matching domains and keep ambiguous requests small."""
     text = re.sub(r"^panda\b[ ,!]+", "", text.casefold().strip(" .,!?\t\r\n"))
     if _CHAT.fullmatch(_normalize(text)):
         return []
     available = {tool["function"]["name"] for tool in tools}
-    selected = available - _KNOWN
+    selected = set()
     # Split before accent removal so the verb "é" isn't a conjunction.
     for raw in _SEPARATOR.split(text):
         clause = _normalize(raw)
@@ -132,7 +132,14 @@ def select_tools(text: str, tools: list[dict]) -> list[dict]:
         for pattern, names in _DOMAINS:
             if pattern.search(clause):
                 matches.update(names)
-        if not matches.intersection(available):
-            return tools
+        if re.search(r"\bem foco\b|\bfoc(?:ar|a|e) (?:o |a )?(?!modo\b)\w+", clause) and "modo foco" not in clause:
+            matches.difference_update({"start_focus_mode", "stop_focus_mode", "focus_temp_exception", "focus_status"})
+        if re.search(r"\bvolume (?:do|da|de) (?!sistema\b|pc\b|computador\b|windows\b|som\b|audio\b)\w+", clause):
+            matches.difference_update({"set_volume", "change_volume", "mute_volume"})
         selected.update(matches)
-    return [tool for tool in tools if tool["function"]["name"] in selected]
+    if not selected.intersection(available):
+        selected.update({"open_app", "focus_window", "play_music", "media_control", "get_datetime",
+                         "lookup_web", "run_routine", "inspect_system"})
+    primary = [t for t in tools if t["function"]["name"] in selected]
+    extensions = [t for t in tools if t["function"]["name"] not in _KNOWN]
+    return (primary + extensions)[:18]

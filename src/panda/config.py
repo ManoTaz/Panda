@@ -33,17 +33,33 @@ OVERRIDABLE_SETTING_KEYS: tuple[str, ...] = (
     "ollama_base_url",
     "ollama_model",
     "ollama_timeout_s",
+    "ollama_task_models",
+    "ollama_thinking",
+    "vram_profile",
+    "ollama_num_gpu",
+    "ollama_num_ctx",
+    "ollama_keep_alive",
     "ollama_auto_start",
     "whisper_model",
     "whisper_device",
     "whisper_compute_type",
     "whisper_language",
+    "whisper_idle_unload_s",
+    "wake_word_force_cpu",
     "piper_executable",
     "piper_voice_model",
     "kokoro_model_path",
     "kokoro_voices_path",
     "kokoro_voice",
     "kokoro_speed",
+    "qwen3_python_path",
+    "qwen3_model_id",
+    "qwen3_voice_instruct",
+    "qwen3_ref_audio",
+    "qwen3_ref_text",
+    "qwen3_cache_enabled",
+    "qwen3_idle_unload_s",
+    "qwen3_device",
     "tts_backend",
     "floating_avatar_enabled",
     "avatar_floating_enabled",
@@ -57,6 +73,7 @@ OVERRIDABLE_SETTING_KEYS: tuple[str, ...] = (
     "audio_sample_rate",
     "audio_max_seconds",
     "audio_silence_timeout_s",
+    "listen_chime_enabled",
     "global_hotkey",
     "mute_hotkey",
     "emergency_stop_hotkey",
@@ -68,6 +85,36 @@ OVERRIDABLE_SETTING_KEYS: tuple[str, ...] = (
     "max_reasoning_steps",
     "confirmation_ttl_seconds",
 )
+
+
+def resolve_vram_profile(profile: str) -> dict[str, Any]:
+    """Mapeia o perfil de GPU/VRAM selecionado para os ajustes correspondentes."""
+    key = (profile or "balanced").strip().casefold()
+    if key == "auto":
+        return {"vram_profile": "auto", "ollama_num_gpu": -1, "whisper_device": "cpu"}
+    if key == "gpu_max":
+        return {
+            "vram_profile": "gpu_max",
+            "ollama_num_gpu": -1,
+            "whisper_device": "auto",
+            "whisper_compute_type": "auto",
+            "wake_word_force_cpu": True,
+        }
+    if key == "cpu_only":
+        return {
+            "vram_profile": "cpu_only",
+            "ollama_num_gpu": 0,
+            "whisper_device": "cpu",
+            "whisper_compute_type": "int8",
+            "wake_word_force_cpu": True,
+        }
+    return {
+        "vram_profile": "balanced",
+        "ollama_num_gpu": 20,
+        "whisper_device": "cpu",
+        "whisper_compute_type": "int8",
+        "wake_word_force_cpu": True,
+    }
 
 
 def default_data_dir() -> Path:
@@ -92,14 +139,22 @@ class PandaConfig(BaseModel):
     db_path: Path = Field(default=None)  # type: ignore[assignment]
 
     ollama_base_url: str = "http://127.0.0.1:11434"
-    ollama_model: str = "gemma4:12b"
+    ollama_model: str = "gemma4:e4b"
     ollama_timeout_s: float = Field(default=30.0, gt=0)
+    ollama_task_models: dict[str, str] = Field(default_factory=dict)
+    ollama_thinking: dict[str, bool] = Field(default_factory=dict)
+    vram_profile: Literal["balanced", "gpu_max", "cpu_only", "auto", "custom"] = "auto"
+    ollama_num_gpu: int = Field(default=-1, ge=-1, le=200)
+    ollama_num_ctx: int = Field(default=16384, ge=2048, le=65536)
+    ollama_keep_alive: str = "30s"
     ollama_auto_start: bool = True
 
     whisper_model: str = "small"
-    whisper_device: str = "auto"
-    whisper_compute_type: str = "auto"
+    whisper_device: str = "cpu"
+    whisper_compute_type: str = "int8"
     whisper_language: str = "pt"
+    whisper_idle_unload_s: int = Field(default=180, ge=0, le=3600)
+    wake_word_force_cpu: bool = True
 
     piper_executable: Path | None = None
     piper_voice_model: Path | None = None
@@ -107,7 +162,19 @@ class PandaConfig(BaseModel):
     kokoro_voices_path: Path | None = None
     kokoro_voice: str = "Pipoca Original"
     kokoro_speed: float = Field(default=1.0, ge=0.5, le=2.0)
-    tts_backend: Literal["auto", "kokoro", "piper", "sapi", "none"] = "auto"
+    qwen3_python_path: Path | None = None
+    qwen3_model_id: str = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
+    qwen3_voice_instruct: str = (
+        "A cheerful, expressive young Brazilian woman speaking native Brazilian Portuguese "
+        "with a natural Brazilian accent, warm and crisp voice, lively and slightly playful "
+        "tone, clear diction, no foreign accent."
+    )
+    qwen3_ref_audio: Path | None = None
+    qwen3_ref_text: str = ""
+    qwen3_cache_enabled: bool = True
+    qwen3_idle_unload_s: int = Field(default=120, ge=0, le=3600)
+    qwen3_device: Literal["auto", "cuda:0", "cpu"] = "auto"
+    tts_backend: Literal["auto", "qwen3", "kokoro", "piper", "sapi", "none"] = "auto"
 
     floating_avatar_enabled: bool = True
     avatar_floating_enabled: bool = True
@@ -123,6 +190,7 @@ class PandaConfig(BaseModel):
     audio_sample_rate: int = Field(default=16000, gt=0)
     audio_max_seconds: float = Field(default=12.0, gt=0)
     audio_silence_timeout_s: float = Field(default=1.0, gt=0)
+    listen_chime_enabled: bool = True
 
     global_hotkey: str = "Ctrl+Alt+Space"
     mute_hotkey: str = "Ctrl+Alt+M"
@@ -179,6 +247,8 @@ class PandaConfig(BaseModel):
         "piper_voice_model",
         "kokoro_model_path",
         "kokoro_voices_path",
+        "qwen3_python_path",
+        "qwen3_ref_audio",
         mode="before",
     )
     @classmethod

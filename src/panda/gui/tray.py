@@ -18,6 +18,7 @@ class PandaTrayIcon(QSystemTrayIcon):
     silent_toggled = Signal(bool)
     wake_word_toggled = Signal(bool)
     avatar_toggle_requested = Signal()
+    free_vram_requested = Signal()
     quit_requested = Signal()
 
     def __init__(
@@ -37,6 +38,7 @@ class PandaTrayIcon(QSystemTrayIcon):
         self.action_avatar = QAction("Mostrar/Ocultar Avatar", self._menu)
         self.action_silent = QAction("Alternar Silencioso", self._menu)
         self.action_silent.setCheckable(True)
+        self.action_free_vram = QAction("Liberar VRAM agora", self._menu)
         self.action_quit = QAction("Sair", self._menu)
 
         self._menu.addAction(self.action_open)
@@ -44,6 +46,7 @@ class PandaTrayIcon(QSystemTrayIcon):
         self._menu.addAction(self.action_wake_word)
         self._menu.addAction(self.action_avatar)
         self._menu.addAction(self.action_silent)
+        self._menu.addAction(self.action_free_vram)
         self._menu.addSeparator()
         self._menu.addAction(self.action_quit)
 
@@ -54,6 +57,7 @@ class PandaTrayIcon(QSystemTrayIcon):
         self.action_wake_word.triggered.connect(self.wake_word_toggled.emit)
         self.action_avatar.triggered.connect(self.avatar_toggle_requested.emit)
         self.action_silent.triggered.connect(self._on_toggle_silent)
+        self.action_free_vram.triggered.connect(self.free_vram_requested.emit)
         self.action_quit.triggered.connect(self.quit_requested.emit)
         self.activated.connect(self._on_activated)
 

@@ -126,11 +126,12 @@ class MainWindow(QMainWindow):
         self.worker.start()
 
         cfg = self.orchestrator.config
+        wake_force_cpu = bool(getattr(cfg, "wake_word_force_cpu", True))
         self.wake_listener = WakeWordListener(
             wake_words=cfg.wake_words,
             whisper_model=cfg.wake_word_whisper_model,
-            device=cfg.whisper_device,
-            compute_type=cfg.whisper_compute_type,
+            device="cpu" if wake_force_cpu else cfg.whisper_device,
+            compute_type="int8" if wake_force_cpu else cfg.whisper_compute_type,
             language=cfg.whisper_language,
             input_device=cfg.audio_input_device,
             sample_rate=cfg.audio_sample_rate,
@@ -147,6 +148,9 @@ class MainWindow(QMainWindow):
         self.status_view.emergency_stop_requested.connect(self._emergency_stop)
         if self.floating_avatar is not None:
             self.floating_avatar.emergency_stop_requested.connect(self._emergency_stop)
+            self.floating_avatar.free_vram_requested.connect(self._on_free_vram)
+        if self.tray_icon is not None and hasattr(self.tray_icon, "free_vram_requested"):
+            self.tray_icon.free_vram_requested.connect(self._on_free_vram)
         progress = self.status_view.task_progress
         progress.pause_requested.connect(self._pause_task)
         progress.resume_requested.connect(self._resume_task)
@@ -162,12 +166,21 @@ class MainWindow(QMainWindow):
         self._reminders_timer.timeout.connect(self._poll_reminders)
         QTimer.singleShot(0, self._check_overdue_reminders_startup)
         self._reminders_timer.start()
+        tts_eng = getattr(self.orchestrator, "tts_engine", None)
+        if tts_eng is not None and callable(getattr(tts_eng, "warm_up_async", None)):
+            tts_eng.warm_up_async()
 
     def _register_emergency(self, shortcut):
         ok, error = self.emergency_key.re_register(shortcut)
         if not ok:
             self.status_view.hotkey_banner.setText(f"Parada de emergência indisponível: {error}")
             self.status_view.hotkey_banner.show()
+
+    def _on_free_vram(self) -> None:
+        msg = self.orchestrator.free_vram()
+        self.status_view.append_system_message(msg)
+        if self.floating_avatar is not None:
+            self.floating_avatar.show_bubble(msg, title="VRAM")
 
     def _pause_task(self):
         plan = self.orchestrator.task_runner.active_task
@@ -739,6 +752,7 @@ class MainWindow(QMainWindow):
         if (not self._is_shut_down and not self.orchestrator.conversation_active
                 and self._followup_request is None and not self.worker.is_busy()):
             self._followup_blocked = False
+            self.orchestrator.notify_listening()
             self.worker.submit_text(text, source="voice", speak=not self.orchestrator.silent_mode)
 
     def _cancel_followup(self) -> None:
@@ -1091,6 +1105,18 @@ class MainWindow(QMainWindow):
         self.orchestrator.on_move_avatar = None
         self.orchestrator.on_pause_avatar_motion = None
         self.orchestrator.on_resume_avatar_motion = None
+        tts_eng = getattr(self.orchestrator, "tts_engine", None)
+        if tts_eng is not None and callable(getattr(tts_eng, "close", None)):
+            try:
+                tts_eng.close()
+            except Exception:
+                pass
+        free_fn = getattr(self.orchestrator, "free_vram", None)
+        if callable(free_fn):
+            try:
+                free_fn()
+            except Exception:
+                pass
         for dlg in list(self._text_dialogs):
             try:
                 dlg.close()

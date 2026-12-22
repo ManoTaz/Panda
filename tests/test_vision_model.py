@@ -40,7 +40,7 @@ def test_scales_images_strips_metadata_and_never_sends_tools(server):
     image = Image.new("RGB", (2560, 720))
     image.info["icc_profile"] = b"secret"
     assert analyze(OllamaInterpreter(), "Leia", [image, image]) == "PANDA"
-    assert calls[0] == {"model": "gemma4:12b"}
+    assert calls[0] == {"model": "gemma4:e4b"}
     assert "tools" not in calls[1]
     system, user = calls[1]["messages"]
     assert system["role"] == "system"
@@ -94,7 +94,7 @@ def test_preflight_blocks_visual_data(server, info):
     with pytest.raises(RuntimeError) as error:
         analyze(OllamaInterpreter(), "segredo", [Image.new("RGB", (1, 1))])
     assert "segredo" not in str(error.value)
-    assert calls == [{"model": "gemma4:12b"}]
+    assert calls == [{"model": "gemma4:e4b"}]
 
 
 def test_reject_tool_calls(server):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from threading import Lock
 from typing import Any
@@ -20,7 +21,9 @@ from panda.ai.base import (
     InterpretationError,
     ToolCall,
 )
-from panda.ai.prompts import build_chat_messages, build_inspection_messages
+from panda.ai.prompts import ACTION_LABEL, build_chat_messages, build_inspection_messages
+
+logger = logging.getLogger("panda.ai.ollama")
 
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
 
@@ -94,19 +97,87 @@ class OllamaInterpreter(CommandInterpreter):
     def __init__(
         self,
         base_url: str = "http://127.0.0.1:11434",
-        model: str = "gemma4:12b",
+        model: str = "gemma4:e4b",
         timeout_s: float = 30.0,
+        num_ctx: int = 16384,
+        keep_alive: str = "30s",
+        num_gpu: int = -1,
         client: httpx.Client | None = None,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.timeout_s = timeout_s
+        self.num_ctx = max(2048, int(num_ctx))
+        self.keep_alive = str(keep_alive or "30s").strip()
+        self.num_gpu = int(num_gpu)
         self._client = client
         self._owns_client = client is None
         self._client_lock = Lock()
         self._closed = False
         self._transport = transport
+        self.task_models = {}
+        self.thinking = {}
+        self.used_models = set()
+
+    def configure_tasks(self, config):
+        self.task_models = dict(config.ollama_task_models)
+        self.thinking = dict(config.ollama_thinking)
+
+    def model_for(self, task: str) -> str:
+        model = self.task_models.get(task, "").strip() or self.model
+        if model != self.model and ("cloud" in model.casefold() or not self.is_local()):
+            raise ValueError("Os modelos especializados exigem Ollama local.")
+        self.used_models.add(model)
+        return model
+
+    def thinking_for(self, task: str) -> bool:
+        return self.thinking.get(task, False)
+
+    def _serialized_keep_alive(self) -> int | str:
+        raw = str(self.keep_alive or "30s").strip()
+        if raw in {"0", "0s"}:
+            return 0
+        return raw
+
+    def _build_options(self, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+        opts: dict[str, Any] = dict(extra or {})
+        opts["num_ctx"] = self.num_ctx
+        if self.num_gpu >= 0:
+            opts["num_gpu"] = self.num_gpu
+        return opts
+
+    def _post_chat(self, url: Any, payload: dict[str, Any], *, use_timeout: bool = True) -> httpx.Response:
+        client = self._get_client()
+        kwargs: dict[str, Any] = {"json": payload, "follow_redirects": False}
+        if use_timeout and self._owns_client:
+            kwargs["timeout"] = self.timeout_s
+        response = client.post(url, **kwargs)
+        if (response.status_code == 400 and "num_gpu" in payload.get("options", {})
+                and re.search(r"num_gpu", response.text, re.I)
+                and re.search(r"unsupported|not supported|unknown|unrecognized", response.text, re.I)):
+            logger.warning(
+                "Ollama retornou HTTP 400 com num_gpu=%s (%s); repetindo sem num_gpu.",
+                payload["options"].get("num_gpu"),
+                response.text[:160],
+            )
+            retry_payload = dict(payload)
+            retry_opts = dict(payload["options"])
+            retry_opts.pop("num_gpu", None)
+            retry_payload["options"] = retry_opts
+            kwargs["json"] = retry_payload
+            response = client.post(url, **kwargs)
+        return response
+
+    @staticmethod
+    def _http_error_detail(response: httpx.Response) -> str:
+        try:
+            body = response.json()
+            if isinstance(body, dict) and body.get("error"):
+                return str(body["error"])[:160]
+        except Exception:
+            pass
+        return (response.text or "").strip()[:160]
 
     def _get_client(self) -> httpx.Client:
         with self._client_lock:
@@ -137,16 +208,35 @@ class OllamaInterpreter(CommandInterpreter):
         except (httpx.InvalidURL, ValueError):
             return False
 
+    def unload_model(self) -> bool:
+        """Descarrega imediatamente o modelo da GPU enviando `keep_alive: 0`."""
+        try:
+            ok = True
+            for model in self.used_models.copy() | {self.model}:
+                response = self._get_client().post(
+                    f"{self.base_url}/api/chat", json={"model": model, "messages": [], "keep_alive": 0},
+                    timeout=5.0)
+                if response.status_code < 400:
+                    self.used_models.discard(model)
+                else:
+                    ok = False
+            return ok
+        except Exception:
+            return False
+
     def plan_ui(self, prompt: str) -> str:
         if not self.is_local():
             raise PermissionError("Planejamento visual requer Ollama local.")
-        response = self._get_client().post(
-            f"{self.base_url}/api/chat",
-            json={"model": self.model, "format": "json", "stream": False, "think": False,
-                  "messages": [{"role": "user", "content": prompt}],
-                  "options": {"temperature": 0, "num_predict": 900}},
-            timeout=self.timeout_s, follow_redirects=False,
-        )
+        payload = {
+            "model": self.model_for("plan"),
+            "format": "json",
+            "stream": False,
+            "think": self.thinking_for("plan"),
+            "keep_alive": self._serialized_keep_alive(),
+            "messages": [{"role": "user", "content": prompt}],
+            "options": self._build_options({"temperature": 0, "num_predict": 900}),
+        }
+        response = self._post_chat(f"{self.base_url}/api/chat", payload)
         response.raise_for_status()
         return response.json()["message"]["content"]
 
@@ -161,11 +251,10 @@ class OllamaInterpreter(CommandInterpreter):
                 "messages": build_inspection_messages(ctx, results),
                 "stream": False,
                 "think": False,
-                "options": {"temperature": 0, "num_predict": 256},
+                "keep_alive": self._serialized_keep_alive(),
+                "options": self._build_options({"temperature": 0, "num_predict": 256}),
             }
-            response = self._get_client().post(
-                url, json=payload, timeout=self.timeout_s, follow_redirects=False,
-            )
+            response = self._post_chat(url, payload)
             response.raise_for_status()
             data = response.json()
             if not isinstance(data, dict) or data.get("error") or data.get("done_reason") == "length":
@@ -189,21 +278,53 @@ class OllamaInterpreter(CommandInterpreter):
         ctx: InterpretationContext,
         tools: list[dict[str, Any]],
     ) -> AIInterpretation:
+        for attempt in range(2):
+            messages = build_chat_messages(ctx)
+            # Approximate prompt budget. Keep the request, observations and tool schemas intact.
+            budget = (self.num_ctx - 384) * 3 - len(json.dumps(tools, ensure_ascii=False))
+            while len(messages) > 2 and sum(len(m["content"]) for m in messages) > budget:
+                messages.pop(1)
+                if messages[1]["role"] == "assistant":
+                    messages.pop(1)
+            if sum(len(m["content"]) for m in messages) > budget and ctx.memories:
+                ctx = ctx.model_copy(update={"memories": [], "recent_turns": []})
+                messages = build_chat_messages(ctx)
+            if attempt:
+                messages[0]["content"] += (
+                    "\nO pedido atual requer uma nova chamada de ferramenta, mesmo se repetido. "
+                    "Se faltar um argumento obrigatório, use a resposta estruturada de esclarecimento."
+                )
+            result = self._interpret_once(messages, tools)
+            missing_music_call = (
+                not ctx.tool_observations
+                and any(t["function"]["name"] == "play_music" for t in tools)
+                and re.fullmatch(r"(?:panda[, ]+)?(?:toca|toque|tocar) [^?!;]+[.!]?", ctx.user_text.strip(), re.I)
+            )
+            if isinstance(result, DirectReply) and (ACTION_LABEL.search(result.message) or missing_music_call):
+                if attempt or not tools:
+                    return InterpretationError(code="invalid_action_text",
+                                               message="Não executei essa ação. Pode repetir o pedido?")
+            elif isinstance(result, InterpretationError) and result.code == "context_length":
+                if attempt or not (ctx.recent_turns or ctx.memories):
+                    return result
+            else:
+                return result
+            ctx = ctx.model_copy(update={"recent_turns": [], "memories": []})
+
+    def _interpret_once(self, messages, tools) -> AIInterpretation:
         payload: dict[str, Any] = {
             "model": self.model,
-            "messages": build_chat_messages(ctx),
+            "think": self.thinking_for("chat"),
+            "messages": messages,
             "tools": tools,
             "stream": False,
-            "options": {"temperature": 0.1},
+            "keep_alive": self._serialized_keep_alive(),
+            "options": self._build_options({"temperature": 0.1}),
         }
         url = f"{self.base_url}/api/chat"
 
         try:
-            client = self._get_client()
-            if self._owns_client:
-                response = client.post(url, json=payload, timeout=self.timeout_s)
-            else:
-                response = client.post(url, json=payload)
+            response = self._post_chat(url, payload, use_timeout=self._owns_client)
         except httpx.TimeoutException as exc:
             return InterpretationError(
                 code="ollama_timeout",
@@ -221,9 +342,18 @@ class OllamaInterpreter(CommandInterpreter):
             )
 
         if response.status_code >= 400:
+            detail = self._http_error_detail(response)
+            if response.status_code == 400 and "context length" in detail.casefold():
+                return InterpretationError(code="context_length",
+                    message="O pedido excede o contexto do Ollama. Reduza o texto ou aumente o contexto em Voz e IA.")
+            msg = (
+                f"Ollama retornou erro HTTP {response.status_code}: {detail}"
+                if detail
+                else f"Ollama retornou erro HTTP {response.status_code}."
+            )
             return InterpretationError(
                 code="ollama_http_error",
-                message=f"Ollama retornou erro HTTP {response.status_code}.",
+                message=msg,
                 raw_output=response.text,
             )
 
@@ -281,7 +411,7 @@ class OllamaInterpreter(CommandInterpreter):
                 )
             return ExecuteActions(
                 calls=calls,
-                assistant_message=content or None,
+                assistant_message=None if ACTION_LABEL.search(content) else content or None,
             )
 
         # 2. Structured JSON fallback inside message.content

@@ -193,6 +193,21 @@ class FasterWhisperSTT(SpeechToTextEngine):
             return False
         return True
 
+    def unload(self) -> None:
+        """Libera o modelo Whisper da memória/VRAM para recarga sob demanda."""
+        self._model = None
+        self._warmup = None
+        import gc
+
+        gc.collect()
+        try:
+            import torch  # type: ignore[import-not-found]
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
     def _load_model(self) -> Any:
         if self._warmup is not None:
             self._model = self._warmup.result()

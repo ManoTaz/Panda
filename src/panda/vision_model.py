@@ -49,7 +49,8 @@ def analyze(interpreter: OllamaInterpreter, question: str, images: list[Image.Im
         raise RuntimeError("Selecione no máximo duas imagens.")
     try:
         url = httpx.URL(interpreter.base_url)
-        model = interpreter.model.strip()
+        task = "research" if research and not images else "vision"
+        model = interpreter.model_for(task).strip()
         if (url.scheme not in ("http", "https") or url.userinfo
                 or url.host not in {"localhost", "127.0.0.1", "::1"}
                 or url.raw_path != b"/" or url.fragment
@@ -73,10 +74,10 @@ def analyze(interpreter: OllamaInterpreter, question: str, images: list[Image.Im
                 side = 1600 if len(images) == 1 else 1280
                 user["images"] = [_encode(image, side) for image in images]
             result = _post(client, str(url.join("/api/chat")), {
-                "model": model, "stream": False, "think": False,
+                "model": model, "stream": False, "think": interpreter.thinking_for(task),
                 "messages": [{"role": "system", "content": (style(profile) + "\n" if profile else "") + _SYSTEM}, user],
                 **({"format": schema} if schema else {}),
-                "options": {"temperature": 0, "num_predict": 1600 if schema else (768 if research else 384)},
+                "options": {**interpreter._build_options(), "temperature": 0, "num_predict": 1600 if schema else (768 if research else 384)},
             })
     except httpx.TimeoutException:
         raise RuntimeError("O Ollama local demorou demais para responder.") from None

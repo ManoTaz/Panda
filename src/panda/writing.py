@@ -180,10 +180,10 @@ def generate(interpreter, request: WritingRequest, *, original="", evidence="", 
     data = {"pedido": request.instruction, "tema": request.query, "original": original,
             "fontes": evidence, "ajuste": revision}
     payload = {
-        "model": interpreter.model, "stream": True, "think": False,
+        "model": interpreter.model_for("writing"), "stream": True, "think": interpreter.thinking_for("writing"),
         "messages": [{"role": "system", "content": _SYSTEM},
                      {"role": "user", "content": json.dumps(data, ensure_ascii=False)}],
-        "options": {"num_predict": 4096, "temperature": 0.25 if original or evidence else 0.7},
+        "options": {**interpreter._build_options(), "num_predict": 4096, "temperature": 0.25 if original or evidence else 0.7},
     }
     seconds = 120 if original or revision else 180
     try:

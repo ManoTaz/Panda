@@ -349,3 +349,21 @@ def register_system_actions(
         requires_confirmation=False,
         category="system",
     )
+
+    class _FreeVramArgs(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+
+    def free_vram(_args: _FreeVramArgs) -> ActionResult:
+        cb = getattr(deps, "on_free_vram", None)
+        msg = cb() if callable(cb) else "VRAM liberada sob demanda."
+        return ActionResult(success=True, verified=True, message=str(msg))
+
+    registry.register(
+        name="free_vram",
+        description="Descarrega Ollama, Qwen3-TTS e Whisper da GPU para liberar VRAM imediatamente.",
+        args_model=_FreeVramArgs,
+        handler=free_vram,
+        safety_level=SafetyLevel.SAFE,
+        requires_confirmation=False,
+        category="system",
+    )

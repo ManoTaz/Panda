@@ -49,7 +49,7 @@ def test_select_relevant_tools(text, expected, tools):
 
 
 def test_ambiguous_command_preserves_catalog(tools):
-    assert select_tools("Faz aquilo de novo", tools) == tools
+    assert 0 < len(select_tools("Faz aquilo de novo", tools)) <= 18
 
 
 @pytest.mark.parametrize("text", ["Quanto tenho de RAM?", "Faz aquilo de novo"])
@@ -75,7 +75,8 @@ def test_can_expand_once_before_execution(tools, signal):
     assert interpret_dynamic(ai, ctx, tools) == final
     first, second = ai.interpret.call_args_list
     assert first.args[0].limited_catalog and len(first.args[1]) < len(tools)
-    assert second.args == (ctx, tools)
+    assert len(first.args[1]) < len(second.args[1]) <= 28
+    assert all(t in tools for t in second.args[1])
     assert not ctx.limited_catalog
 
 
@@ -86,7 +87,7 @@ def test_expansion_never_bypasses_permissions(tools):
     result = interpret_dynamic(ai, InterpretationContext(user_text="Que horas são?"), allowed)
     assert result.code == "unavailable_tool"
     assert ai.interpret.call_count == 2
-    assert ai.interpret.call_args.args[1] == allowed
+    assert all(t in allowed for t in ai.interpret.call_args.args[1])
 
 
 def test_greeting_does_not_enable_actions(tools):
@@ -110,7 +111,9 @@ def test_clarification_keeps_context_and_tools(tools):
     ai = Mock()
     ctx = InterpretationContext(user_text="Spotify", clarification_history=["Qual app?"])
     interpret_dynamic(ai, ctx, tools)
-    ai.interpret.assert_called_once_with(ctx, tools)
+    assert ai.interpret.call_count == 1
+    assert ai.interpret.call_args.args[0].clarification_history == ctx.clarification_history
+    assert 0 < len(ai.interpret.call_args.args[1]) <= 18
 
 
 def test_custom_routine_trigger_and_filtered_prompt(tools):

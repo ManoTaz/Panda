@@ -150,6 +150,15 @@ class PreferencesView(QWidget):
         self.avatar_contextual_checkbox = QCheckBox("Animações contextuais do avatar (ex.: varredura na Visão)")
         form.addRow("Avatar (animações):", self.avatar_contextual_checkbox)
 
+        self.listen_chime_checkbox = QCheckBox("Tocar um som curto quando o microfone abrir")
+        from panda.audio.chime import play_listen_chime
+        sound_row = QHBoxLayout()
+        sound_row.addWidget(self.listen_chime_checkbox)
+        self.preview_chime = QPushButton("Testar som")
+        self.preview_chime.clicked.connect(lambda: play_listen_chime())
+        sound_row.addWidget(self.preview_chime)
+        form.addRow("Som ao abrir o microfone:", sound_row)
+
         self.advanced_toggle_button = QPushButton("Opções avançadas de continuidade ▸")
         self.advanced_toggle_button.setCheckable(True)
         self.advanced_toggle_button.toggled.connect(self._toggle_advanced_continuity)
@@ -327,6 +336,7 @@ class PreferencesView(QWidget):
         self.focus_auto_close_checkbox.setChecked(bool(getattr(cfg, "focus_auto_close_enabled", False)))
         self.avatar_floating_checkbox.setChecked(bool(getattr(cfg, "avatar_floating_enabled", True)))
         self.avatar_contextual_checkbox.setChecked(bool(getattr(cfg, "avatar_contextual_animations", True)))
+        self.listen_chime_checkbox.setChecked(bool(getattr(cfg, "listen_chime_enabled", True)))
         self.followup_question_timeout_spin.setValue(float(cfg.followup_question_timeout_s))
         self.farewell_ends_session_checkbox.setChecked(bool(cfg.farewell_ends_session))
         self.followup_countdown_ring_checkbox.setChecked(bool(cfg.followup_countdown_ring))
@@ -424,6 +434,7 @@ class PreferencesView(QWidget):
                 "focus_auto_close_enabled": self.focus_auto_close_checkbox.isChecked(),
                 "avatar_floating_enabled": self.avatar_floating_checkbox.isChecked(),
                 "avatar_contextual_animations": self.avatar_contextual_checkbox.isChecked(),
+                "listen_chime_enabled": self.listen_chime_checkbox.isChecked(),
                 "farewell_ends_session": self.farewell_ends_session_checkbox.isChecked(),
                 "followup_countdown_ring": self.followup_countdown_ring_checkbox.isChecked(),
                 "interrupt_by_hotkey": self.interrupt_by_hotkey_checkbox.isChecked(),

@@ -41,7 +41,7 @@ if (!$engine) { exit 1 }
 $memory = [IO.MemoryStream]::new()
 [Console]::OpenStandardInput().CopyTo($memory)
 $memory.Position = 0
-$stream = [System.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($memory)
+$stream = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($memory)
 $decoder = Wait-Operation ($decoderType::CreateAsync($stream)) $decoderType
 $bitmap = Wait-Operation ($decoder.GetSoftwareBitmapAsync()) $bitmapType
 $result = Wait-Operation ($engine.RecognizeAsync($bitmap)) $resultType

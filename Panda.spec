@@ -11,6 +11,7 @@ hiddenimports = ['win32com.client', 'win32api', 'win32gui', 'win32ui', 'win32cli
 datas += collect_data_files('trafilatura')
 datas += collect_data_files('courlan')
 datas += collect_data_files('htmldate')
+datas += [('src/panda/tts/qwen3_worker.py', 'panda/tts')]
 datas += copy_metadata('kokoro-onnx')
 datas += copy_metadata('trafilatura', recursive=True)
 binaries += collect_dynamic_libs('ctranslate2')

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 from panda.ai.base import InterpretationContext
 from panda.ai.personality import style
@@ -77,8 +78,15 @@ def build_system_prompt(ctx: InterpretationContext) -> str:
             "Para conversa, responda em texto sem executar ações.",
         ]
         if tools:
-            lines.append("Se faltar uma função necessária, responda apenas FULL_CATALOG.")
+            if ctx.other_tools:
+                lines.append("Se faltar uma função necessária, responda FULL_CATALOG seguido "
+                             "apenas do nome relevante desta lista: " + ", ".join(ctx.other_tools))
+            else:
+                lines.append("Se faltar uma função necessária, responda apenas FULL_CATALOG.")
         if "play_music" in tools:
+            lines.append("Ao pedir para tocar, um artista ou banda já basta. Chame play_music "
+                         "imediatamente com query igual ao nome, sem pedir faixa ou álbum. "
+                         "Nunca anuncie reprodução sem uma chamada real.")
             lines.append(f"Música (default_music_service): {default_music}. Para playlist use playlist=true "
                          "e preserve o nome em query. Se faltar o nome, pergunte.")
             if local_music_dirs:
@@ -194,22 +202,23 @@ def build_system_prompt(ctx: InterpretationContext) -> str:
     return "\n".join(lines)
 
 
+ACTION_LABEL = re.compile(r"\[\s*a[cç][oõ]es\s*:", re.I)
+
+
 def build_chat_messages(ctx: InterpretationContext) -> list[dict[str, str]]:
     """Build the full chat message sequence for `/api/chat`."""
     messages: list[dict[str, str]] = [
-        {"role": "system", "content": build_system_prompt(ctx)}
+        {"role": "system", "content": build_system_prompt(ctx) +
+         "\nPara agir use tool_calls. Nunca escreva rótulos de ações na resposta. "
+         "Focar um aplicativo significa trazer a janela à frente. "
+         "Com aplicativo nomeado, ajuste apenas o volume dele."}
     ]
 
     for turn in ctx.recent_turns:
         if turn.user_text:
             messages.append({"role": "user", "content": turn.user_text})
-        summary_parts: list[str] = []
-        if turn.actions_executed:
-            summary_parts.append(f"[Ações: {', '.join(turn.actions_executed)}]")
-        if turn.assistant_message:
-            summary_parts.append(turn.assistant_message)
-        if summary_parts:
-            messages.append({"role": "assistant", "content": " ".join(summary_parts)})
+        if turn.assistant_message and not ACTION_LABEL.search(turn.assistant_message):
+            messages.append({"role": "assistant", "content": turn.assistant_message})
 
     messages.append({"role": "user", "content": ctx.user_text})
     return messages

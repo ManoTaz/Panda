@@ -75,6 +75,7 @@ def build_orchestrator(
         silent_mode=silent_mode,
         action_deps=deps,
     )
+    deps.on_free_vram = orchestrator.free_vram
     return orchestrator, db
 
 

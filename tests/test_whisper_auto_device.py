@@ -102,7 +102,9 @@ def test_default_device_and_pcm(runtime, tmp_path, count, expected):
     from panda.stt.faster_whisper_stt import create_stt_engine
 
     runtime.count = count
-    engine = create_stt_engine(PandaConfig(data_dir=tmp_path))
+    engine = create_stt_engine(
+        PandaConfig(data_dir=tmp_path, whisper_device="auto", whisper_compute_type="auto")
+    )
     audio = AudioResult.from_pcm(b"\x00\x80\x00\x00\x00\x40")
     assert engine.transcribe(audio).text == "ok"
     assert runtime.calls[0][1:3] == expected

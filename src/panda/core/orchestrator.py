@@ -35,6 +35,7 @@ from panda import desktop_input, research
 from panda.documents import save_document
 from panda.audio.base import AudioCaptureBackend, AudioCaptureError
 from panda.audio.capture import QtAudioCapture, SoundDeviceCapture, create_audio_capture
+from panda.audio.chime import play_listen_chime
 from panda.ai.personality import load_personality
 from panda.ai.conversation import smart_dictation, spoken, voice_request
 from panda import writing, writing_input, verification
@@ -322,7 +323,12 @@ class PandaOrchestrator:
             base_url=self.config.ollama_base_url,
             model=self.config.ollama_model,
             timeout_s=self.config.ollama_timeout_s,
+            num_ctx=getattr(self.config, "ollama_num_ctx", 16384),
+            keep_alive=getattr(self.config, "ollama_keep_alive", "30s"),
+            num_gpu=getattr(self.config, "ollama_num_gpu", -1),
         )
+        if isinstance(self.interpreter, OllamaInterpreter):
+            self.interpreter.configure_tasks(self.config)
         if audio_capture is not None:
             self.audio_capture: AudioCaptureBackend | None = audio_capture
         else:
@@ -477,9 +483,40 @@ class PandaOrchestrator:
             except Exception as exc:
                 logger.warning("Erro no state_listener (%s): %s", new_state.value, exc)
 
+    def notify_listening(self) -> None:
+        play_listen_chime(enabled=self.config.listen_chime_enabled, silent_mode=self.silent_mode)
+
     def set_silent_mode(self, enabled: bool) -> bool:
         self.silent_mode = bool(enabled)
         return self.silent_mode
+
+    def free_vram(self) -> str:
+        """Descarrega imediatamente Ollama, Qwen3-TTS e Whisper principal da GPU."""
+        freed: list[str] = []
+        unload_ollama = getattr(self.interpreter, "unload_model", None)
+        if callable(unload_ollama):
+            try:
+                if unload_ollama():
+                    freed.append("Ollama")
+            except Exception:
+                pass
+        unload_tts = getattr(self.tts_engine, "unload_model", None)
+        if callable(unload_tts):
+            try:
+                if unload_tts():
+                    freed.append("Qwen3-TTS")
+            except Exception:
+                pass
+        unload_stt = getattr(self.stt_engine, "unload", None)
+        if callable(unload_stt):
+            try:
+                unload_stt()
+                freed.append("Whisper")
+            except Exception:
+                pass
+        if not freed:
+            return "Nenhum modelo estava carregado na VRAM no momento."
+        return f"VRAM liberada! Descarreguei: {', '.join(freed)}."
 
     def toggle_silent_mode(self) -> bool:
         self.silent_mode = not self.silent_mode
@@ -509,7 +546,11 @@ class PandaOrchestrator:
                 self.cancel_vision()
             self.interpreter.base_url = new_config.ollama_base_url.rstrip("/")
             self.interpreter.model = new_config.ollama_model
+            self.interpreter.configure_tasks(new_config)
             self.interpreter.timeout_s = new_config.ollama_timeout_s
+            self.interpreter.num_ctx = int(getattr(new_config, "ollama_num_ctx", 16384))
+            self.interpreter.keep_alive = str(getattr(new_config, "ollama_keep_alive", "30s"))
+            self.interpreter.num_gpu = int(getattr(new_config, "ollama_num_gpu", -1))
 
         if isinstance(self.stt_engine, FasterWhisperSTT):
             model_changed = (
@@ -678,6 +719,10 @@ class PandaOrchestrator:
                 start_timeout = float(self.config.followup_question_timeout_s)
             elif is_followup_window:
                 start_timeout = float(self.config.followup_timeout_s)
+            if hasattr(self.audio_capture, "on_capture_ready"):
+                self.audio_capture.on_capture_ready = self.notify_listening
+            else:
+                self.notify_listening()
             try:
                 audio = self.audio_capture.capture_utterance(
                     max_seconds=limit,
@@ -685,6 +730,8 @@ class PandaOrchestrator:
                     silence_timeout_s=self.config.audio_silence_timeout_s,
                 )
             finally:
+                if hasattr(self.audio_capture, "on_capture_ready"):
+                    self.audio_capture.on_capture_ready = None
                 if hasattr(self.audio_capture, "on_speech_start"):
                     self.audio_capture.on_speech_start = None
         except Exception as exc:

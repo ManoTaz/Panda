@@ -26,6 +26,7 @@ class InterpretationContext(BaseModel):
     user_text: str
     personality: str = Field(default="", repr=False)
     recent_turns: list[ContextTurn] = Field(default_factory=list)
+    other_tools: tuple[str, ...] = ()
     limited_catalog: frozenset[str] | None = None
     conversation_active: bool = False
     proactivity_level: Literal["discreta", "equilibrada", "proativa"] = "equilibrada"

@@ -16,6 +16,14 @@ def _ensure_stdio() -> None:
 
 def main() -> int:
     _ensure_stdio()
+    if sys.argv[1:] == ["--chime-self-test"]:
+        import winsound
+        from panda.audio.chime import play_listen_chime
+
+        def play_sync(data):
+            winsound.PlaySound(data, winsound.SND_MEMORY)
+
+        return 0 if play_listen_chime(player=play_sync) else 18
     if sys.argv[1:] == ["--migration-self-test"]:
         import logging
         from pathlib import Path
@@ -23,7 +31,7 @@ def main() -> int:
         from PySide6.QtWidgets import QApplication
         from panda.__main__ import build_orchestrator
         from panda.gui.main_window import MainWindow
-        from panda.storage.database import DatabaseManager, _migration_v1
+        from panda.storage.database import MIGRATIONS, DatabaseManager, _migration_v1
         from panda.storage.repositories import MemoriesRepo
 
         app = QApplication([])
@@ -42,7 +50,8 @@ def main() -> int:
                 window = MainWindow(orch)
                 try:
                     window.knowledge_view.refresh()
-                    return 0 if db.applied_migrations() == [1, 2] and not MemoriesRepo(db).list_all() else 17
+                    expected = [version for version, _ in MIGRATIONS]
+                    return 0 if db.applied_migrations() == expected and not MemoriesRepo(db).list_all() else 17
                 finally:
                     window.shutdown()
             finally:

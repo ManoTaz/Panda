@@ -107,7 +107,7 @@ class VoiceAISettingsView(QWidget):
         ollama_form.addRow("URL do Ollama:", self.ollama_url_input)
 
         self.ollama_model_input = QLineEdit()
-        self.ollama_model_input.setPlaceholderText("gemma4:12b")
+        self.ollama_model_input.setPlaceholderText("gemma4:e4b")
         ollama_form.addRow("Modelo:", self.ollama_model_input)
 
         self.ollama_timeout_spin = QDoubleSpinBox()
@@ -120,6 +120,62 @@ class VoiceAISettingsView(QWidget):
             "Iniciar Ollama automaticamente com o Panda"
         )
         ollama_form.addRow("", self.ollama_auto_start_checkbox)
+
+        self.vram_profile_combo = QComboBox()
+        self.vram_profile_combo.addItem("Automático (Whisper na CPU)", "auto")
+        self.vram_profile_combo.addItem("Equilibrado (GPU + RAM)", "balanced")
+        self.vram_profile_combo.addItem("Máxima Velocidade (GPU)", "gpu_max")
+        self.vram_profile_combo.addItem("Zero VRAM (CPU / RAM)", "cpu_only")
+        self.vram_profile_combo.addItem("Personalizado", "custom")
+        ollama_form.addRow("Perfil de GPU / VRAM:", self.vram_profile_combo)
+        self.context_size = QSpinBox()
+        self.context_size.setRange(2048, 65536)
+        self.context_size.setSingleStep(2048)
+        ollama_form.addRow("Contexto (tokens):", self.context_size)
+        self.gpu_layers = QSpinBox()
+        self.gpu_layers.setRange(-1, 200)
+        self.gpu_layers.setSpecialValueText("Automático")
+        ollama_form.addRow("Camadas na GPU (0 = CPU):", self.gpu_layers)
+        self.gpu_layers.valueChanged.connect(lambda _: self.vram_profile_combo.setCurrentIndex(
+            self.vram_profile_combo.findData("custom")))
+
+        def apply_profile(index):
+            from panda.config import resolve_vram_profile
+            profile = self.vram_profile_combo.itemData(index)
+            if profile != "custom":
+                values = resolve_vram_profile(profile)
+                self.gpu_layers.setValue(values["ollama_num_gpu"])
+                self.vram_profile_combo.setCurrentIndex(index)
+                self.whisper_device_combo.setCurrentText(values["whisper_device"])
+
+        self.vram_profile_combo.activated.connect(apply_profile)
+        defaults = QPushButton("Aplicar Gemma 4 E4B com 16.384 tokens")
+
+        def reset_model():
+            self.ollama_model_input.setText("gemma4:e4b")
+            self.context_size.setValue(16384)
+            apply_profile(0)
+
+        defaults.clicked.connect(reset_model)
+        ollama_form.addRow(defaults)
+        self.task_fields = {}
+        self.thinking_fields = {}
+        for key, label in [("chat", "Comandos e conversa"), ("plan", "Planejamento"),
+                           ("writing", "Escrita"), ("vision", "Visão"), ("research", "Pesquisa")]:
+            if key != "chat":
+                field = self.task_fields[key] = QLineEdit()
+                field.setPlaceholderText("Usar modelo principal")
+                ollama_form.addRow(label, field)
+            check = self.thinking_fields[key] = QCheckBox("Raciocínio estendido · " + label)
+            ollama_form.addRow(check)
+
+        self.ollama_keep_alive_combo = QComboBox()
+        self.ollama_keep_alive_combo.addItem("Imediato (0)", "0")
+        self.ollama_keep_alive_combo.addItem("30 segundos", "30s")
+        self.ollama_keep_alive_combo.addItem("1 minuto", "1m")
+        self.ollama_keep_alive_combo.addItem("2 minutos", "2m")
+        self.ollama_keep_alive_combo.addItem("5 minutos", "5m")
+        ollama_form.addRow("Manter Ollama na VRAM por:", self.ollama_keep_alive_combo)
 
         layout.addWidget(ollama_group)
 
@@ -158,8 +214,55 @@ class VoiceAISettingsView(QWidget):
         tts_form.setSpacing(8)
 
         self.tts_backend_combo = QComboBox()
-        self.tts_backend_combo.addItems(["auto", "kokoro", "piper", "sapi", "none"])
+        self.tts_backend_combo.addItems(["auto", "qwen3", "kokoro", "piper", "sapi", "none"])
         tts_form.addRow("Backend TTS:", self.tts_backend_combo)
+
+        # Fase 5.2: Qwen3-TTS (VoiceDesign e 0.6B-Base Voice Clone via .venv-tts)
+        self.qwen3_model_combo = QComboBox()
+        self.qwen3_model_combo.setEditable(True)
+        self.qwen3_model_combo.addItem(
+            "Qwen/Qwen3-TTS-12Hz-0.6B-Base",
+            "Qwen/Qwen3-TTS-12Hz-0.6B-Base",
+        )
+        self.qwen3_model_combo.addItem(
+            "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+            "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+        )
+        self.qwen3_model_combo.setToolTip(
+            "0.6B-Base: ~1,5 GB VRAM (Voice Clone). 1.7B-VoiceDesign: ~4 GB VRAM (descrição)."
+        )
+        tts_form.addRow("Modelo Qwen3-TTS:", self.qwen3_model_combo)
+
+        qwen_py_row = QHBoxLayout()
+        self.qwen3_python_input = QLineEdit()
+        self.qwen3_python_input.setPlaceholderText("Auto (.venv-tts)")
+        qwen_py_row.addWidget(self.qwen3_python_input, 1)
+        self.browse_qwen3_python_button = QPushButton("Procurar...")
+        self.browse_qwen3_python_button.clicked.connect(self._browse_qwen3_python)
+        qwen_py_row.addWidget(self.browse_qwen3_python_button)
+        tts_form.addRow("Qwen3-TTS Python (.venv-tts):", qwen_py_row)
+
+        qwen_ref_row = QHBoxLayout()
+        self.qwen3_ref_audio_input = QLineEdit()
+        self.qwen3_ref_audio_input.setPlaceholderText("Opcional: áudio .wav/.mp3 (5-10s) para clonar voz")
+        qwen_ref_row.addWidget(self.qwen3_ref_audio_input, 1)
+        self.browse_qwen3_ref_button = QPushButton("Procurar...")
+        self.browse_qwen3_ref_button.clicked.connect(self._browse_qwen3_ref_audio)
+        qwen_ref_row.addWidget(self.browse_qwen3_ref_button)
+        tts_form.addRow("Áudio de referência (.wav):", qwen_ref_row)
+
+        self.qwen3_ref_text_input = QLineEdit()
+        self.qwen3_ref_text_input.setPlaceholderText("Transcrição exata do áudio de referência (opcional)")
+        tts_form.addRow("Transcrição da referência:", self.qwen3_ref_text_input)
+
+        qwen_inst_row = QHBoxLayout()
+        self.qwen3_instruct_input = QLineEdit()
+        self.qwen3_instruct_input.setPlaceholderText("Descrição da voz / sotaque (VoiceDesign)")
+        qwen_inst_row.addWidget(self.qwen3_instruct_input, 1)
+        self.test_qwen3_voice_button = QPushButton("Testar voz")
+        self.test_qwen3_voice_button.clicked.connect(self._test_qwen3_voice)
+        qwen_inst_row.addWidget(self.test_qwen3_voice_button)
+        tts_form.addRow("Descrição da voz / Sotaque:", qwen_inst_row)
 
         kokoro_model_row = QHBoxLayout()
         self.kokoro_model_input = QLineEdit()
@@ -385,6 +488,72 @@ class VoiceAISettingsView(QWidget):
         if path:
             self.kokoro_voices_input.setText(path)
 
+    def _browse_qwen3_python(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Selecionar Python do ambiente .venv-tts",
+            "",
+            "Executáveis (*.exe);;Todos os Arquivos (*.*)",
+        )
+        if path:
+            self.qwen3_python_input.setText(path)
+
+    def _browse_qwen3_ref_audio(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Selecionar Áudio de Referência (.wav / .mp3)",
+            "",
+            "Áudio (*.wav *.mp3);;Todos os Arquivos (*.*)",
+        )
+        if path:
+            self.qwen3_ref_audio_input.setText(path)
+
+    def _test_qwen3_voice(self) -> None:
+        from panda.tts.qwen3_tts import Qwen3TTSEngine
+
+        self.test_qwen3_voice_button.setEnabled(False)
+        self._set_feedback("Gerando teste de voz com Qwen3-TTS...", "warning")
+        py_path = self.qwen3_python_input.text().strip() or None
+        model_id = self.qwen3_model_combo.currentText().strip() or "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
+        instruct = self.qwen3_instruct_input.text().strip()
+        ref_audio = self.qwen3_ref_audio_input.text().strip() or None
+        ref_text = self.qwen3_ref_text_input.text().strip()
+        cfg = self._orchestrator.config
+
+        class _VoiceTestThread(QThread):
+            done = Signal(bool, str)
+
+            def run(self) -> None:
+                eng = Qwen3TTSEngine(
+                    python_path=py_path,
+                    model_id=model_id,
+                    voice_instruct=instruct,
+                    ref_audio=ref_audio,
+                    ref_text=ref_text,
+                    device=getattr(cfg, "qwen3_device", "auto"),
+                    data_dir=cfg.data_dir,
+                    cache_enabled=False,
+                )
+                try:
+                    res = eng.speak("Oi! Esta é a minha nova voz em português brasileiro. Gostou?")
+                    self.done.emit(res.spoken, res.error or "")
+                except Exception as exc:
+                    self.done.emit(False, str(exc))
+                finally:
+                    eng.close()
+
+        self._qwen_test_thread = _VoiceTestThread(self)
+
+        def _on_done(ok: bool, err: str) -> None:
+            self.test_qwen3_voice_button.setEnabled(True)
+            if ok:
+                self._set_feedback("Teste de voz Qwen3-TTS concluído!", "success")
+            else:
+                self._set_feedback(f"Falha no teste de voz Qwen3-TTS: {err}", "error")
+
+        self._qwen_test_thread.done.connect(_on_done)
+        self._qwen_test_thread.start()
+
     def _start_kokoro_download(self) -> None:
         self.download_kokoro_button.setEnabled(False)
         self._set_feedback("Baixando modelo Kokoro INT8 e vozes para a pasta de dados...", "warning")
@@ -455,6 +624,18 @@ class VoiceAISettingsView(QWidget):
         self.ollama_model_input.setText(cfg.ollama_model)
         self.ollama_timeout_spin.setValue(float(cfg.ollama_timeout_s))
         self.ollama_auto_start_checkbox.setChecked(bool(cfg.ollama_auto_start))
+        self.context_size.setValue(cfg.ollama_num_ctx)
+        self.gpu_layers.setValue(cfg.ollama_num_gpu)
+        for key, field in self.task_fields.items():
+            field.setText(cfg.ollama_task_models.get(key, ""))
+        for key, check in self.thinking_fields.items():
+            check.setChecked(cfg.ollama_thinking.get(key, False))
+        prof_idx = self.vram_profile_combo.findData(str(getattr(cfg, "vram_profile", "balanced")))
+        if prof_idx >= 0:
+            self.vram_profile_combo.setCurrentIndex(prof_idx)
+        ka_idx = self.ollama_keep_alive_combo.findData(str(getattr(cfg, "ollama_keep_alive", "30s")))
+        if ka_idx >= 0:
+            self.ollama_keep_alive_combo.setCurrentIndex(ka_idx)
 
         self.whisper_model_combo.setCurrentText(cfg.whisper_model)
         dev_idx = self.whisper_device_combo.findText(cfg.whisper_device)
@@ -468,6 +649,17 @@ class VoiceAISettingsView(QWidget):
             self.tts_backend_combo.setCurrentIndex(tts_idx)
         self.kokoro_model_input.setText(str(cfg.kokoro_model_path) if cfg.kokoro_model_path else "")
         self.kokoro_voices_input.setText(str(cfg.kokoro_voices_path) if cfg.kokoro_voices_path else "")
+        self.qwen3_python_input.setText(
+            str(cfg.qwen3_python_path) if getattr(cfg, "qwen3_python_path", None) else ""
+        )
+        self.qwen3_model_combo.setCurrentText(
+            str(getattr(cfg, "qwen3_model_id", "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"))
+        )
+        self.qwen3_ref_audio_input.setText(
+            str(cfg.qwen3_ref_audio) if getattr(cfg, "qwen3_ref_audio", None) else ""
+        )
+        self.qwen3_ref_text_input.setText(str(getattr(cfg, "qwen3_ref_text", "")))
+        self.qwen3_instruct_input.setText(str(getattr(cfg, "qwen3_voice_instruct", "")))
         self.kokoro_voice_combo.setCurrentText(cfg.kokoro_voice)
         self.kokoro_speed_spin.setValue(float(cfg.kokoro_speed))
         self.piper_exe_input.setText(str(cfg.piper_executable) if cfg.piper_executable else "")
@@ -548,24 +740,43 @@ class VoiceAISettingsView(QWidget):
         piper_model = self.piper_model_input.text().strip() or None
         kokoro_model = self.kokoro_model_input.text().strip() or None
         kokoro_voices = self.kokoro_voices_input.text().strip() or None
+        qwen3_python = self.qwen3_python_input.text().strip() or None
+        qwen3_model = self.qwen3_model_combo.currentText().strip() or "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
+        qwen3_ref_audio = self.qwen3_ref_audio_input.text().strip() or None
+        qwen3_ref_text = self.qwen3_ref_text_input.text().strip()
+        qwen3_instruct = self.qwen3_instruct_input.text().strip()
         kokoro_voice = self.kokoro_voice_combo.currentText().strip() or KOKORO_PTBR_VOICES[0]
         tts_backend = self.tts_backend_combo.currentText().strip()
         audio_device = self.audio_device_combo.currentData()
+
+        selected_profile = str(self.vram_profile_combo.currentData() or "balanced")
+        selected_keep_alive = str(self.ollama_keep_alive_combo.currentData() or "30s")
 
         payload: dict[str, Any] = {
             "ollama_base_url": ollama_url,
             "ollama_model": ollama_model,
             "ollama_timeout_s": float(self.ollama_timeout_spin.value()),
             "ollama_auto_start": self.ollama_auto_start_checkbox.isChecked(),
+            "ollama_keep_alive": selected_keep_alive,
             "whisper_model": whisper_model,
             "whisper_device": whisper_device,
             "whisper_compute_type": whisper_compute,
             "whisper_language": whisper_lang,
+            "vram_profile": selected_profile,
+            "ollama_num_ctx": self.context_size.value(),
+            "ollama_num_gpu": self.gpu_layers.value(),
+            "ollama_task_models": {k: f.text().strip() for k, f in self.task_fields.items() if f.text().strip()},
+            "ollama_thinking": {k: f.isChecked() for k, f in self.thinking_fields.items()},
             "tts_backend": tts_backend,
             "kokoro_model_path": kokoro_model,
             "kokoro_voices_path": kokoro_voices,
             "kokoro_voice": kokoro_voice,
             "kokoro_speed": float(self.kokoro_speed_spin.value()),
+            "qwen3_python_path": qwen3_python,
+            "qwen3_model_id": qwen3_model,
+            "qwen3_ref_audio": qwen3_ref_audio,
+            "qwen3_ref_text": qwen3_ref_text,
+            "qwen3_voice_instruct": qwen3_instruct,
             "piper_executable": piper_exe,
             "piper_voice_model": piper_model,
             "audio_input_device": audio_device,
@@ -588,6 +799,8 @@ class VoiceAISettingsView(QWidget):
         }
 
         self._settings_repo.set_many(payload)
+        self.whisper_device_combo.setCurrentText(str(payload["whisper_device"]))
+        self.whisper_compute_combo.setCurrentText(str(payload["whisper_compute_type"]))
         self._orchestrator.reload_settings()
         self.hotkey_changed.emit(hotkey_str)
         self.mute_hotkey_changed.emit(mute_hotkey_str)
