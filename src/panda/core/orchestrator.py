@@ -28,11 +28,12 @@ from panda.vision import (
     VisionSession,
     extract_screen_query,
     parse_vision_research_request,
-    sanitize_screen_query,
 )
 from panda.vision import Request as VisionRequest
 from panda import desktop_input, research
-from panda.documents import save_document
+from panda.documents import Draft, save_document
+from panda.research_memory import ResearchMemory
+from panda.research_references import resolve as resolve_research
 from panda.audio.base import AudioCaptureBackend, AudioCaptureError
 from panda.audio.capture import QtAudioCapture, SoundDeviceCapture, create_audio_capture
 from panda.audio.chime import play_listen_chime
@@ -250,6 +251,9 @@ def _session_turn(method):
         reset_metrics()
         token = current_turn.set(Turn(self._cancelled, self.registry.validate_call))
         self._turn.inside = True
+        if (not self.conversation_active and self._research_expires
+                and time.monotonic() >= self._research_expires):
+            self.clear_research()
         self._turn.generation = self._generation
         self._turn.session = self._session
         self._turn.private = self._session is not None and self._private_session
@@ -267,6 +271,10 @@ def _session_turn(method):
                 if (result.status in {"reply", "success"} and result.message and not self.dictating
                         and not self._cancelled() and (result.sources or result.history_id or result.actions_executed)):
                     self._recent_reply = (time.monotonic() + 90, result.message[:18000], result.sources)
+            if result.end_session:
+                self.clear_research()
+            elif result.status != "silence" and self.research_memory.items:
+                self._research_expires = time.monotonic() + 90
             if self.conversation_active and result.status != "silence":
                 self._last_activity = time.monotonic()
             return result
@@ -372,6 +380,8 @@ class PandaOrchestrator:
         self._vision = VisionSession()
         self._recent_reply = None
         self._turn = threading.local()
+        self.research_memory = ResearchMemory()
+        self._research_expires = 0.0
         self._private_session = False
         self._last_activity = 0.0
         self._state_listener = state_listener
@@ -388,10 +398,17 @@ class PandaOrchestrator:
     def dictating(self) -> bool:
         return self._dictation_target is not None
 
+    def clear_research(self) -> None:
+        self.research_memory.clear()
+        self._research_expires = 0.0
+        if self._recent_reply and self._recent_reply[2]:
+            self._recent_reply = None
+
     def start_conversation(self) -> None:
         if self.conversation_active:
             return
         self.cancel_pending()
+        self.clear_research()
         self.context_window.clear()
         self._private_session = self.config.conversation_temporary
         self._last_activity = time.monotonic()
@@ -407,6 +424,7 @@ class PandaOrchestrator:
         self._set_state(AssistantState.IDLE)
 
     def stop_conversation(self) -> None:
+        self.clear_research()
         self.task_runner.cancel()
         self.ui_workflow.stop()
         self.cancel_writing()
@@ -540,6 +558,10 @@ class PandaOrchestrator:
         old_config = self.config
         new_config = load_effective_config(self._base_config, self.settings_repo)
         self.config = new_config
+        if (not new_config.followup_context or old_config.ollama_model != new_config.ollama_model
+                or old_config.ollama_base_url != new_config.ollama_base_url
+                or old_config.ollama_task_models != new_config.ollama_task_models):
+            self.clear_research()
         if self._action_deps is not None:
             self._action_deps.config = new_config
         if old_config.conversation_roots != new_config.conversation_roots:
@@ -1128,7 +1150,7 @@ class PandaOrchestrator:
                 return self._task_run_to_result(outcome, transcript, speak)
             if isinstance(outcome, str):
                 return self._research_reply(outcome, speak, transcript=transcript)
-            if (mode in {"leia tudo", "le tudo", "leia a resposta toda", "leia a resposta completa"}
+            if (self.config.followup_context and mode in {"leia tudo", "le tudo", "leia a resposta toda", "leia a resposta completa"}
                     and self._recent_reply and self._recent_reply[0] > time.monotonic()):
                 _, message, links = self._recent_reply
                 self._set_state(AssistantState.RESPONDING)
@@ -1136,7 +1158,7 @@ class PandaOrchestrator:
                 self._set_state(AssistantState.IDLE)
                 return PipelineResult(state=self.state, status="reply", transcript=transcript,
                                       message=message, sources=links)
-            if (mode in {"resume isso", "resuma isso", "so me fala os nomes", "so os nomes",
+            if (self.config.followup_context and mode in {"resume isso", "resuma isso", "so me fala os nomes", "so os nomes",
                          "me explica de um jeito mais simples", "me da mais detalhes"}
                     and self._recent_reply and self._recent_reply[0] > time.monotonic()
                     and isinstance(self.interpreter, OllamaInterpreter) and self.interpreter.is_local()):
@@ -1208,28 +1230,11 @@ class PandaOrchestrator:
         pending_topic = self._pending_clarification
         routed = voice_request(cleaned) if source == "voice" else cleaned
         search = research.parse_query(routed)
-        if search is not None and search.query:
-            if re.search(
-                r"\b(?:dela|dele|disso|isso|essa musica|esse erro|essa imagem)\b",
-                normalize_phrase(search.query),
-            ):
-                ref_text = ""
-                if self._recent_reply is not None and time.monotonic() < self._recent_reply[0]:
-                    ref_text = self._recent_reply[1]
-                else:
-                    recent = self.context_window.get_recent_turns()
-                    if recent:
-                        ref_text = recent[-1].assistant_message
-                if ref_text:
-                    enriched = sanitize_screen_query(f"{search.query} {ref_text[:120]}")
-                    if enriched:
-                        search = research.SearchRequest(
-                            enriched,
-                            search.browser,
-                            search.deep,
-                            search.links,
-                            search.document,
-                        )
+        if not pending_topic and self.config.followup_context and self.research_memory.items:
+            if not search or not (search.browser or search.links or search.document):
+                contextual = self._research_followup(routed, source, transcript, speak, search)
+                if contextual is not None:
+                    return contextual
         if (not search and not pending_topic and getattr(self._turn, "question", False)
                 and self.config.followup_context):
             turns = self.context_window.get_recent_turns()
@@ -1334,17 +1339,17 @@ class PandaOrchestrator:
         if self.conversation_active:
             tools = [t for t in tools if t["function"]["name"] != "get_system_info"]
 
+        _lookup_cache: dict[str, research.SearchResult] = {}
         try:
             if browser_query:
                 interpretation = ExecuteActions(calls=[ToolCall(name="search_web", arguments={"query": browser_query})])
             else:
-                _lookup_cache: dict[str, research.SearchResult] = {}
-
                 def _lookup_for_chain(query: str) -> str:
                     if research.sensitive(query):
                         return "Consulta recusada: contém dados pessoais ou sensíveis."
                     endpoint = self.settings_repo.get("searxng_url", research.DEFAULT_URL)
                     res = research.search(query, endpoint, self.interpreter, self._cancelled, deep=False)
+                    self._remember_research(query, res)
                     _lookup_cache[query.strip().casefold()] = res
                     if res.sources:
                         srcs = "; ".join(f"{t} ({u})" for t, u in res.sources[:3])
@@ -1405,6 +1410,9 @@ class PandaOrchestrator:
                     expects_reply=False,
                     end_session=True,
                 )
+            if _lookup_cache:
+                links = list(dict.fromkeys(link for item in _lookup_cache.values() for link in item.sources))
+                return self._research_reply(interpretation.message, speak, transcript=transcript, sources=links)
             self.context_window.add_turn(
                 user_text=raw_input_for_history,
                 assistant_message=interpretation.message,
@@ -1517,7 +1525,7 @@ class PandaOrchestrator:
                             transcript=transcript,
                             status="reply",
                         )
-                    cached_lw = locals().get("_lookup_cache", {}).get(query.casefold())
+                    cached_lw = _lookup_cache.get(query.casefold())
                     if cached_lw is not None:
                         return self._research_reply(
                             cached_lw.answer,
@@ -1671,6 +1679,8 @@ class PandaOrchestrator:
                         self.interpreter, cancelled, deep=True)
                     if not result.sources or not result.answer or result.answer.startswith("Encontrei resultados, mas"):
                         raise RuntimeError("Não consegui reunir fontes suficientes para escrever.")
+                    if not cancelled():
+                        self._remember_research(request.query, result)
                     args.update(evidence=result.answer, sources=result.sources)
                     self._set_state(AssistantState.INTERPRETING)
             if cancelled():
@@ -1705,6 +1715,70 @@ class PandaOrchestrator:
                               message=prompt + "\n\n" + draft, confirmation_prompt=prompt,
                               confirmation_token=pending.token, confirmation_label="Inserir",
                               sources=args["sources"])
+
+    def _remember_research(self, query, result):
+        if (self.config.followup_context and not self._cancelled() and result.sources
+                and result.answer and not research.sensitive(query)
+                and not result.answer.startswith("Encontrei resultados, mas não consegui gerar")):
+            self.research_memory.add(query, result.answer, result.sources)
+
+    def _research_followup(self, request, source, transcript, speak, search):
+        """Use bounded evidence only on a local path with no action tools."""
+        from panda.pages import references_valid
+        from panda.vision_model import analyze
+
+        items = self.research_memory.items
+        if not items:
+            return None
+        mode = re.sub(r"^(?:(?:ei|ok) )?panda ", "", normalize_phrase(request))
+        if mode in {"quais foram as fontes", "quais sao as fontes", "mostra as fontes",
+                    "mostre as fontes", "quais as fontes", "e as fontes"}:
+            links = self._recent_reply[2] if self._recent_reply and self._recent_reply[2] else items[-1].sources
+            return self._research_reply("Fontes consultadas na resposta anterior.", speak,
+                                        transcript=transcript, sources=links)
+        if re.fullmatch(
+            r"(?:panda )?(?:salva|salve|guarde|guarda|anote|anota) "
+            r"(?:(?:a|essa|esta|o|esse|este) )?(?:comparacao|pesquisa|resumo|resultado|isso)"
+            r"(?: (?:num|em um|no|como) (?:documento|arquivo|markdown|cofre|md))?(?: por favor)?", mode
+        ):
+            if not self._recent_reply or not self._recent_reply[2]:
+                return self._research_reply("Qual resultado você quer salvar?", speak, transcript=transcript)
+            _, answer, links = self._recent_reply
+            try:
+                draft = Draft(title="Resultado de pesquisa", summary=answer)
+            except ValueError:
+                return self._research_reply("Peça um resumo mais curto antes de salvar.", speak, transcript=transcript)
+            saved = self._save_research(draft, "notes", links, speak)
+            saved.transcript = transcript
+            return saved
+
+        ref = resolve_research(request, [item.query for item in items])
+        if ref is None:
+            return None
+        if ref.kind == "clarify":
+            return self._research_reply(ref.query, speak, transcript=transcript)
+        if ref.kind == "search":
+            return self._research(research.SearchRequest(ref.query, False, deep=bool(search and search.deep)),
+                                  source, transcript, speak)
+        if not isinstance(self.interpreter, OllamaInterpreter) or not self.interpreter.is_local():
+            return self._research_reply("Selecione um modelo local para consultar pesquisas anteriores.",
+                                        speak, transcript=transcript)
+        evidence, links = self.research_memory.evidence(items[i] for i in ref.indices)
+        if self._cancelled():
+            return self._stopped()
+        self._set_state(AssistantState.INTERPRETING)
+        try:
+            question = (ref.query + "\nResponda sobre os resultados anteriores. Preserve valores, "
+                        "moedas e datas. Cite as fontes com os números fornecidos entre colchetes. "
+                        "Se os dados forem parciais, explique o que falta. Não invente dados nem URLs.")
+            text = analyze(self.interpreter, question, [], evidence, research=True,
+                           profile=load_personality(self.config.data_dir))
+        except RuntimeError as exc:
+            return self._research_reply(str(exc), speak, transcript=transcript, status="execution_error")
+        if not references_valid(text, len(links)):
+            return self._research_reply("Os resultados anteriores não bastam. Qual assunto devo pesquisar?",
+                                        speak, transcript=transcript)
+        return self._research_reply(text, speak, transcript=transcript, sources=links)
 
     def _research_reply(self, message, speak, *, transcript=None, sources=(), status="reply"):
         if self._cancelled():
@@ -1763,6 +1837,7 @@ class PandaOrchestrator:
             return self._research_prompt(research.BROWSER_ACTION, {"query": query, "url": url,
                                                                   "document": search.document},
                                          prompt, source, transcript, speak)
+        self._remember_research(query, result)
         if result.draft and search.document:
             if offer_save:
                 if self._cancelled():
@@ -1990,6 +2065,7 @@ class PandaOrchestrator:
                     message=str(exc),
                     failed=True,
                 )
+            self._remember_research(query, result)
             plan.shared_data["research_summary"] = result.answer
             plan.shared_data["sources"] = list(result.sources)
             return StepResult(output=result.answer, message="Pesquisa concluída.")
@@ -2132,11 +2208,7 @@ class PandaOrchestrator:
                 transcript=transcript,
                 status="execution_error",
             )
-        self.context_window.add_turn(
-            user_text=transcript or query,
-            assistant_message=result.answer,
-            actions_executed=["lookup_web"],
-        )
+        self._remember_research(query, result)
         return self._research_reply(
             result.answer,
             speak,

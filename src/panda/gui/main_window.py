@@ -972,6 +972,7 @@ class MainWindow(QMainWindow):
         if (not self._is_shut_down and not self.orchestrator.conversation_active
                 and self._followup_request is None and not self.worker.is_busy()):
             self._followup_blocked = False
+            self.orchestrator.clear_research()
             self.orchestrator.notify_listening()
             self.worker.submit_text(text, source="voice", speak=not self.orchestrator.silent_mode)
 
@@ -1030,6 +1031,7 @@ class MainWindow(QMainWindow):
             or self._followup_capture is not None
         )
         if in_followup:
+            self.orchestrator.clear_research()
             self._cancel_followup()
             if self.floating_avatar is not None:
                 self.floating_avatar.set_state(AssistantState.IDLE)
@@ -1055,6 +1057,7 @@ class MainWindow(QMainWindow):
             return
         self._cancel_followup()
         self._followup_blocked = False
+        self.orchestrator.clear_research()
         self.nav_list.setCurrentRow(0)
         self._refresh_nav_icons(0)
         self.wake_listener.set_paused(True)
@@ -1172,6 +1175,7 @@ class MainWindow(QMainWindow):
     @Slot(bool)
     def set_wake_word_enabled(self, enabled: bool) -> None:
         if not enabled:
+            self.orchestrator.clear_research()
             self._followup_blocked = True
             self._cancel_followup()
         if not enabled and self.orchestrator.conversation_active:
@@ -1250,6 +1254,10 @@ class MainWindow(QMainWindow):
         if (result.status == "execution_error" and result.transcript is None
                 and self.orchestrator.conversation_active):
             self.toggle_conversation()
+        if (not self.orchestrator.conversation_active and self._typed_turn is None
+                and not waiting and self._followup_request is None
+                and (result.status == "silence" or result.transcript is not None)):
+            self.orchestrator.clear_research()
         if result.status == "silence":
             self._followup_request = None
             self._next_turn.stop()
@@ -1261,6 +1269,7 @@ class MainWindow(QMainWindow):
 
     @Slot(str)
     def _on_worker_error(self, message: str) -> None:
+        self.orchestrator.clear_research()
         self._finish_writing_preview()
         if self.orchestrator.conversation_active:
             self.toggle_conversation()
