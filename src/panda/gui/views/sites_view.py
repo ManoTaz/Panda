@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from panda.gui.theme import make_icon_button, make_noir_card
 from panda.registry.security import validate_http_url
 from panda.storage.models import FavoriteSite
 from panda.storage.repositories import SitesRepo, normalize_text
@@ -36,24 +37,24 @@ class SitesView(QWidget):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(20, 20, 20, 20)
+        root.setContentsMargins(22, 16, 22, 16)
         root.setSpacing(12)
 
-        header = QHBoxLayout()
-        title = QLabel("Sites e Atalhos Favoritos")
-        title.setObjectName("PageTitle")
-        header.addWidget(title)
-        header.addStretch(1)
+        list_card, list_body = make_noir_card(margins=(16, 14, 16, 14), spacing=10)
 
-        self.refresh_button = QPushButton("Atualizar")
-        self.refresh_button.clicked.connect(self.refresh)
-        header.addWidget(self.refresh_button)
-        root.addLayout(header)
-
+        search_row = QHBoxLayout()
+        search_row.setSpacing(8)
         self.search_input = QLineEdit()
+        self.search_input.setMinimumHeight(34)
+        self.search_input.setClearButtonEnabled(True)
         self.search_input.setPlaceholderText("Filtrar sites por nome, URL ou apelido...")
         self.search_input.textChanged.connect(self._render_table)
-        root.addWidget(self.search_input)
+        search_row.addWidget(self.search_input, 1)
+
+        self.refresh_button = make_icon_button("refresh", "Atualizar lista de sites", size=(34, 34))
+        self.refresh_button.clicked.connect(self.refresh)
+        search_row.addWidget(self.refresh_button)
+        list_body.addLayout(search_row)
 
         self.table = QTableWidget(0, 3)
         self.table.setHorizontalHeaderLabels(["Nome", "URL", "Apelidos"])
@@ -61,56 +62,72 @@ class SitesView(QWidget):
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(34)
+        self.table.setStyleSheet(
+            "QTableWidget { background-color: #090d0c; border: 1px solid rgba(255, 255, 255, 0.09); "
+            "border-radius: 10px; }"
+            "QTableWidget::item { padding: 6px 9px; }"
+            "QTableWidget::item:selected { background-color: rgba(112, 244, 177, 0.16); color: #f3f6f5; }"
+        )
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         self.table.itemSelectionChanged.connect(self._on_selection_changed)
-        root.addWidget(self.table, 1)
+        list_body.addWidget(self.table, 1)
 
-        form_card = QFrame()
-        form_card.setObjectName("CardFrame")
-        form_outer = QVBoxLayout(form_card)
-        form_outer.setContentsMargins(14, 12, 14, 12)
-        form_outer.setSpacing(10)
+        root.addWidget(list_card, 1)
+
+        form_card, form_body = make_noir_card("Detalhes do Site")
 
         form = QFormLayout()
-        form.setSpacing(8)
+        form.setSpacing(9)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
 
         self.name_input = QLineEdit()
+        self.name_input.setMinimumHeight(32)
         self.name_input.setPlaceholderText("Ex.: GitHub")
         form.addRow("Nome:", self.name_input)
 
         self.url_input = QLineEdit()
+        self.url_input.setMinimumHeight(32)
         self.url_input.setPlaceholderText("Ex.: https://github.com")
         form.addRow("URL:", self.url_input)
 
         self.aliases_input = QLineEdit()
+        self.aliases_input.setMinimumHeight(32)
         self.aliases_input.setPlaceholderText("Separados por vírgula (ex.: git, codigo)")
         form.addRow("Apelidos:", self.aliases_input)
 
-        form_outer.addLayout(form)
+        form_body.addLayout(form)
 
         self.feedback_label = QLabel("")
         self.feedback_label.setWordWrap(True)
         self.feedback_label.hide()
-        form_outer.addWidget(self.feedback_label)
+        form_body.addWidget(self.feedback_label)
 
         btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
         self.new_button = QPushButton("Novo")
+        self.new_button.setMinimumHeight(32)
         self.new_button.clicked.connect(self.clear_form)
         btn_row.addWidget(self.new_button)
         btn_row.addStretch(1)
 
         self.delete_button = QPushButton("Excluir")
         self.delete_button.setObjectName("DangerButton")
+        self.delete_button.setMinimumHeight(32)
         self.delete_button.clicked.connect(self.delete_selected)
         btn_row.addWidget(self.delete_button)
 
         self.save_button = QPushButton("Salvar Site")
         self.save_button.setObjectName("PrimaryButton")
+        self.save_button.setMinimumHeight(32)
         self.save_button.clicked.connect(self.save_site)
         btn_row.addWidget(self.save_button)
-        form_outer.addLayout(btn_row)
+        form_body.addLayout(btn_row)
 
         root.addWidget(form_card)
 

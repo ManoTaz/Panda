@@ -6,13 +6,15 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -29,6 +31,15 @@ from panda.audio.base import AudioDeviceInfo
 from panda.audio.capture import create_audio_capture
 from panda.core.orchestrator import PandaOrchestrator
 from panda.gui.hotkey import parse_hotkey
+from panda.gui.theme import (
+    ToggleSwitch,
+    add_noir_kv_row,
+    configure_transparent_scroll_area,
+    create_lucide_icon,
+    make_icon_button,
+    make_noir_card,
+    make_shortcut_chip,
+)
 from panda.storage.repositories import SettingsRepo
 from panda.tts.kokoro_tts import (
     KOKORO_PTBR_VOICES,
@@ -75,67 +86,78 @@ class VoiceAISettingsView(QWidget):
         self._orchestrator = orchestrator
 
         self._build_ui()
+        self._save_shortcut = QShortcut(QKeySequence("Ctrl+S"), self)
+        self._save_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._save_shortcut.activated.connect(self.save_settings)
         self.refresh_audio_devices()
         self.load_from_config()
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(20, 20, 20, 20)
-        outer.setSpacing(12)
-
-        header = QHBoxLayout()
-        title = QLabel("Configurações de Voz e IA")
-        title.setObjectName("PageTitle")
-        header.addWidget(title)
-        header.addStretch(1)
-        outer.addLayout(header)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         container = QWidget()
-        layout = QVBoxLayout(container)
-        layout.setContentsMargins(0, 0, 6, 0)
-        layout.setSpacing(12)
+        configure_transparent_scroll_area(scroll, container, "VoiceAI")
 
-        # Grupo Ollama
-        ollama_group = QGroupBox("IA Local (Ollama)")
-        ollama_form = QFormLayout(ollama_group)
-        ollama_form.setSpacing(8)
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(22, 16, 22, 16)
+        layout.setSpacing(14)
+
+        def _make_form() -> QFormLayout:
+            f = QFormLayout()
+            f.setSpacing(9)
+            f.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            f.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+            return f
+
+        # ── 1. IA Local (Ollama) ─────────────────────────────────────────────
+        ollama_card, ollama_body = make_noir_card("IA Local (Ollama)")
+        ollama_form = _make_form()
 
         self.ollama_url_input = QLineEdit()
+        self.ollama_url_input.setMinimumHeight(32)
         self.ollama_url_input.setPlaceholderText("http://127.0.0.1:11434")
         ollama_form.addRow("URL do Ollama:", self.ollama_url_input)
 
         self.ollama_model_input = QLineEdit()
+        self.ollama_model_input.setMinimumHeight(32)
         self.ollama_model_input.setPlaceholderText("gemma4:e4b")
         ollama_form.addRow("Modelo:", self.ollama_model_input)
 
         self.ollama_timeout_spin = QDoubleSpinBox()
+        self.ollama_timeout_spin.setMinimumHeight(32)
         self.ollama_timeout_spin.setRange(1.0, 300.0)
         self.ollama_timeout_spin.setDecimals(1)
         self.ollama_timeout_spin.setSuffix(" s")
         ollama_form.addRow("Timeout (segundos):", self.ollama_timeout_spin)
 
-        self.ollama_auto_start_checkbox = QCheckBox(
-            "Iniciar Ollama automaticamente com o Panda"
-        )
-        ollama_form.addRow("", self.ollama_auto_start_checkbox)
+        ollama_body.addLayout(ollama_form)
+        self.ollama_auto_start_checkbox = ToggleSwitch("")
+        add_noir_kv_row(ollama_body, "Iniciar Ollama automaticamente com a Panda", self.ollama_auto_start_checkbox)
 
+        ollama_form2 = _make_form()
         self.vram_profile_combo = QComboBox()
+        self.vram_profile_combo.setMinimumHeight(32)
         self.vram_profile_combo.addItem("Automático (Whisper na CPU)", "auto")
         self.vram_profile_combo.addItem("Equilibrado (GPU + RAM)", "balanced")
         self.vram_profile_combo.addItem("Máxima Velocidade (GPU)", "gpu_max")
         self.vram_profile_combo.addItem("Zero VRAM (CPU / RAM)", "cpu_only")
         self.vram_profile_combo.addItem("Personalizado", "custom")
-        ollama_form.addRow("Perfil de GPU / VRAM:", self.vram_profile_combo)
+        ollama_form2.addRow("Perfil de GPU / VRAM:", self.vram_profile_combo)
         self.context_size = QSpinBox()
+        self.context_size.setMinimumHeight(32)
         self.context_size.setRange(2048, 65536)
         self.context_size.setSingleStep(2048)
-        ollama_form.addRow("Contexto (tokens):", self.context_size)
+        ollama_form2.addRow("Contexto (tokens):", self.context_size)
         self.gpu_layers = QSpinBox()
+        self.gpu_layers.setMinimumHeight(32)
         self.gpu_layers.setRange(-1, 200)
         self.gpu_layers.setSpecialValueText("Automático")
-        ollama_form.addRow("Camadas na GPU (0 = CPU):", self.gpu_layers)
+        ollama_form2.addRow("Camadas na GPU (0 = CPU):", self.gpu_layers)
         self.gpu_layers.valueChanged.connect(lambda _: self.vram_profile_combo.setCurrentIndex(
             self.vram_profile_combo.findData("custom")))
 
@@ -149,7 +171,12 @@ class VoiceAISettingsView(QWidget):
                 self.whisper_device_combo.setCurrentText(values["whisper_device"])
 
         self.vram_profile_combo.activated.connect(apply_profile)
-        defaults = QPushButton("Aplicar Gemma 4 E4B com 16.384 tokens")
+        ollama_body.addLayout(ollama_form2)
+
+        quick_ai_row = QHBoxLayout()
+        quick_ai_row.setSpacing(8)
+        defaults = QPushButton("Aplicar Gemma 4 E4B (16k)")
+        defaults.setMinimumHeight(30)
 
         def reset_model():
             self.ollama_model_input.setText("gemma4:e4b")
@@ -157,39 +184,66 @@ class VoiceAISettingsView(QWidget):
             apply_profile(0)
 
         defaults.clicked.connect(reset_model)
-        ollama_form.addRow(defaults)
+        quick_ai_row.addWidget(defaults)
+
+        self.auto_thinking_button = QPushButton("Raciocínio automático em todas as tarefas")
+        self.auto_thinking_button.setMinimumHeight(30)
+        self.auto_thinking_button.clicked.connect(self._use_auto_thinking)
+        quick_ai_row.addWidget(self.auto_thinking_button)
+        quick_ai_row.addStretch(1)
+        ollama_body.addLayout(quick_ai_row)
+
+        ollama_tasks = _make_form()
         self.task_fields = {}
+        complex_model = self.task_fields["complex_chat"] = QLineEdit()
+        complex_model.setMinimumHeight(32)
+        complex_model.setPlaceholderText("Usar modelo principal")
+        complex_model.setToolTip("Opcional. Usado com 5 pontos ou mais em comandos e conversa, "
+                                 "inclusive ao pedir para pensar com calma. Exige um modelo local.")
+        ollama_tasks.addRow("Comandos complexos (5+):", complex_model)
         self.thinking_fields = {}
         for key, label in [("chat", "Comandos e conversa"), ("plan", "Planejamento"),
                            ("writing", "Escrita"), ("vision", "Visão"), ("research", "Pesquisa")]:
             if key != "chat":
                 field = self.task_fields[key] = QLineEdit()
+                field.setMinimumHeight(32)
                 field.setPlaceholderText("Usar modelo principal")
-                ollama_form.addRow(label, field)
-            check = self.thinking_fields[key] = QCheckBox("Raciocínio estendido · " + label)
-            ollama_form.addRow(check)
+                ollama_tasks.addRow(label + ":", field)
+            mode = self.thinking_fields[key] = QComboBox()
+            mode.setMinimumHeight(32)
+            mode.addItem("Automático", "auto")
+            mode.addItem("Sempre rápido", "never")
+            mode.addItem("Sempre raciocinar", "always")
+            mode.setToolTip(
+                "No automático, a Panda avalia o pedido localmente. "
+                "Para um pedido específico, diga “pensa com calma” ou “responde rapidinho”."
+            )
+            ollama_tasks.addRow("Raciocínio · " + label + ":", mode)
 
         self.ollama_keep_alive_combo = QComboBox()
+        self.ollama_keep_alive_combo.setMinimumHeight(32)
         self.ollama_keep_alive_combo.addItem("Imediato (0)", "0")
         self.ollama_keep_alive_combo.addItem("30 segundos", "30s")
         self.ollama_keep_alive_combo.addItem("1 minuto", "1m")
         self.ollama_keep_alive_combo.addItem("2 minutos", "2m")
         self.ollama_keep_alive_combo.addItem("5 minutos", "5m")
-        ollama_form.addRow("Manter Ollama na VRAM por:", self.ollama_keep_alive_combo)
+        ollama_tasks.addRow("Manter Ollama na VRAM por:", self.ollama_keep_alive_combo)
+        ollama_body.addLayout(ollama_tasks)
 
-        layout.addWidget(ollama_group)
+        layout.addWidget(ollama_card)
 
-        # Grupo Whisper STT
-        whisper_group = QGroupBox("Reconhecimento de Fala (Whisper STT)")
-        whisper_form = QFormLayout(whisper_group)
-        whisper_form.setSpacing(8)
+        # ── 2. Reconhecimento de Fala (Whisper STT) ──────────────────────────
+        whisper_card, whisper_body = make_noir_card("Reconhecimento de Fala (Whisper STT)")
+        whisper_form = _make_form()
 
         self.whisper_model_combo = QComboBox()
+        self.whisper_model_combo.setMinimumHeight(32)
         self.whisper_model_combo.setEditable(True)
         self.whisper_model_combo.addItems(["tiny", "base", "small", "medium", "large-v3-turbo", "large-v3"])
         whisper_form.addRow("Modelo Whisper:", self.whisper_model_combo)
 
         self.whisper_device_combo = QComboBox()
+        self.whisper_device_combo.setMinimumHeight(32)
         self.whisper_device_combo.addItems(["auto", "cpu", "cuda"])
         self.whisper_device_combo.setToolTip(
             "Auto usa CUDA quando disponível e volta à CPU em caso de falha. "
@@ -198,27 +252,30 @@ class VoiceAISettingsView(QWidget):
         whisper_form.addRow("Dispositivo:", self.whisper_device_combo)
 
         self.whisper_compute_combo = QComboBox()
+        self.whisper_compute_combo.setMinimumHeight(32)
         self.whisper_compute_combo.setEditable(True)
         self.whisper_compute_combo.addItems(["auto", "int8", "int8_float16", "int8_float32", "float16", "float32"])
         whisper_form.addRow("Precisão (compute_type):", self.whisper_compute_combo)
 
         self.whisper_language_input = QLineEdit()
+        self.whisper_language_input.setMinimumHeight(32)
         self.whisper_language_input.setPlaceholderText("pt")
         whisper_form.addRow("Idioma:", self.whisper_language_input)
+        whisper_body.addLayout(whisper_form)
 
-        layout.addWidget(whisper_group)
+        layout.addWidget(whisper_card)
 
-        # Grupo TTS
-        tts_group = QGroupBox("Síntese de Voz (TTS)")
-        tts_form = QFormLayout(tts_group)
-        tts_form.setSpacing(8)
+        # ── 3. Síntese de Voz (TTS) ──────────────────────────────────────────
+        tts_card, tts_body = make_noir_card("Síntese de Voz (TTS)")
+        tts_form = _make_form()
 
         self.tts_backend_combo = QComboBox()
+        self.tts_backend_combo.setMinimumHeight(32)
         self.tts_backend_combo.addItems(["auto", "qwen3", "kokoro", "piper", "sapi", "none"])
         tts_form.addRow("Backend TTS:", self.tts_backend_combo)
 
-        # Fase 5.2: Qwen3-TTS (VoiceDesign e 0.6B-Base Voice Clone via .venv-tts)
         self.qwen3_model_combo = QComboBox()
+        self.qwen3_model_combo.setMinimumHeight(32)
         self.qwen3_model_combo.setEditable(True)
         self.qwen3_model_combo.addItem(
             "Qwen/Qwen3-TTS-12Hz-0.6B-Base",
@@ -234,202 +291,252 @@ class VoiceAISettingsView(QWidget):
         tts_form.addRow("Modelo Qwen3-TTS:", self.qwen3_model_combo)
 
         qwen_py_row = QHBoxLayout()
+        qwen_py_row.setSpacing(8)
         self.qwen3_python_input = QLineEdit()
+        self.qwen3_python_input.setMinimumHeight(32)
         self.qwen3_python_input.setPlaceholderText("Auto (.venv-tts)")
         qwen_py_row.addWidget(self.qwen3_python_input, 1)
-        self.browse_qwen3_python_button = QPushButton("Procurar...")
+        self.browse_qwen3_python_button = make_icon_button("folder", "Selecionar python.exe (.venv-tts)")
         self.browse_qwen3_python_button.clicked.connect(self._browse_qwen3_python)
         qwen_py_row.addWidget(self.browse_qwen3_python_button)
-        tts_form.addRow("Qwen3-TTS Python (.venv-tts):", qwen_py_row)
+        tts_form.addRow("Qwen3-TTS Python:", qwen_py_row)
 
         qwen_ref_row = QHBoxLayout()
+        qwen_ref_row.setSpacing(8)
         self.qwen3_ref_audio_input = QLineEdit()
+        self.qwen3_ref_audio_input.setMinimumHeight(32)
         self.qwen3_ref_audio_input.setPlaceholderText("Opcional: áudio .wav/.mp3 (5-10s) para clonar voz")
         qwen_ref_row.addWidget(self.qwen3_ref_audio_input, 1)
-        self.browse_qwen3_ref_button = QPushButton("Procurar...")
+        self.browse_qwen3_ref_button = make_icon_button("folder", "Selecionar áudio de referência")
         self.browse_qwen3_ref_button.clicked.connect(self._browse_qwen3_ref_audio)
         qwen_ref_row.addWidget(self.browse_qwen3_ref_button)
-        tts_form.addRow("Áudio de referência (.wav):", qwen_ref_row)
+        tts_form.addRow("Áudio de referência:", qwen_ref_row)
 
         self.qwen3_ref_text_input = QLineEdit()
+        self.qwen3_ref_text_input.setMinimumHeight(32)
         self.qwen3_ref_text_input.setPlaceholderText("Transcrição exata do áudio de referência (opcional)")
         tts_form.addRow("Transcrição da referência:", self.qwen3_ref_text_input)
 
         qwen_inst_row = QHBoxLayout()
+        qwen_inst_row.setSpacing(8)
         self.qwen3_instruct_input = QLineEdit()
+        self.qwen3_instruct_input.setMinimumHeight(32)
         self.qwen3_instruct_input.setPlaceholderText("Descrição da voz / sotaque (VoiceDesign)")
         qwen_inst_row.addWidget(self.qwen3_instruct_input, 1)
-        self.test_qwen3_voice_button = QPushButton("Testar voz")
+        self.test_qwen3_voice_button = make_icon_button("volume", "Testar voz Qwen3-TTS", color="#70f4b1")
         self.test_qwen3_voice_button.clicked.connect(self._test_qwen3_voice)
         qwen_inst_row.addWidget(self.test_qwen3_voice_button)
-        tts_form.addRow("Descrição da voz / Sotaque:", qwen_inst_row)
+        tts_form.addRow("Descrição / Sotaque:", qwen_inst_row)
 
         kokoro_model_row = QHBoxLayout()
+        kokoro_model_row.setSpacing(8)
         self.kokoro_model_input = QLineEdit()
+        self.kokoro_model_input.setMinimumHeight(32)
         self.kokoro_model_input.setPlaceholderText("Auto (<data_dir>/models/kokoro/kokoro-v1.0.int8.onnx)")
         kokoro_model_row.addWidget(self.kokoro_model_input, 1)
-        self.browse_kokoro_model_button = QPushButton("Procurar...")
+        self.browse_kokoro_model_button = make_icon_button("folder", "Selecionar modelo Kokoro (.onnx)")
         self.browse_kokoro_model_button.clicked.connect(self._browse_kokoro_model)
         kokoro_model_row.addWidget(self.browse_kokoro_model_button)
         tts_form.addRow("Modelo Kokoro (.onnx):", kokoro_model_row)
 
         kokoro_voices_row = QHBoxLayout()
+        kokoro_voices_row.setSpacing(8)
         self.kokoro_voices_input = QLineEdit()
+        self.kokoro_voices_input.setMinimumHeight(32)
         self.kokoro_voices_input.setPlaceholderText("Auto (<data_dir>/models/kokoro/voices-v1.0.bin)")
         kokoro_voices_row.addWidget(self.kokoro_voices_input, 1)
-        self.browse_kokoro_voices_button = QPushButton("Procurar...")
+        self.browse_kokoro_voices_button = make_icon_button("folder", "Selecionar arquivo de vozes Kokoro (.bin)")
         self.browse_kokoro_voices_button.clicked.connect(self._browse_kokoro_voices)
         kokoro_voices_row.addWidget(self.browse_kokoro_voices_button)
         tts_form.addRow("Vozes Kokoro (.bin):", kokoro_voices_row)
 
         kokoro_voice_row = QHBoxLayout()
+        kokoro_voice_row.setSpacing(8)
         self.kokoro_voice_combo = QComboBox()
+        self.kokoro_voice_combo.setMinimumHeight(32)
         self.kokoro_voice_combo.setEditable(True)
         self.kokoro_voice_combo.addItems(list(KOKORO_PTBR_VOICES))
         kokoro_voice_row.addWidget(self.kokoro_voice_combo, 1)
-        self.download_kokoro_button = QPushButton("Baixar Kokoro INT8 (~142 MB)")
+        self.download_kokoro_button = QPushButton(" Baixar Kokoro INT8 (~142 MB)")
+        self.download_kokoro_button.setIcon(create_lucide_icon("download", "#70f4b1", 15))
+        self.download_kokoro_button.setMinimumHeight(32)
         self.download_kokoro_button.clicked.connect(self._start_kokoro_download)
         kokoro_voice_row.addWidget(self.download_kokoro_button)
         tts_form.addRow("Voz Kokoro (pt-BR):", kokoro_voice_row)
 
         self.kokoro_speed_spin = QDoubleSpinBox()
+        self.kokoro_speed_spin.setMinimumHeight(32)
         self.kokoro_speed_spin.setRange(0.5, 2.0)
         self.kokoro_speed_spin.setSingleStep(0.05)
         self.kokoro_speed_spin.setDecimals(2)
         tts_form.addRow("Velocidade Kokoro:", self.kokoro_speed_spin)
 
         piper_exe_row = QHBoxLayout()
+        piper_exe_row.setSpacing(8)
         self.piper_exe_input = QLineEdit()
+        self.piper_exe_input.setMinimumHeight(32)
         self.piper_exe_input.setPlaceholderText("Caminho opcional para piper.exe")
         piper_exe_row.addWidget(self.piper_exe_input, 1)
-        self.browse_piper_exe_button = QPushButton("Procurar...")
+        self.browse_piper_exe_button = make_icon_button("folder", "Selecionar piper.exe")
         self.browse_piper_exe_button.clicked.connect(self._browse_piper_exe)
         piper_exe_row.addWidget(self.browse_piper_exe_button)
         tts_form.addRow("Executável Piper:", piper_exe_row)
 
         piper_model_row = QHBoxLayout()
+        piper_model_row.setSpacing(8)
         self.piper_model_input = QLineEdit()
+        self.piper_model_input.setMinimumHeight(32)
         self.piper_model_input.setPlaceholderText("Caminho opcional para modelo .onnx do Piper")
         piper_model_row.addWidget(self.piper_model_input, 1)
-        self.browse_piper_model_button = QPushButton("Procurar...")
+        self.browse_piper_model_button = make_icon_button("folder", "Selecionar modelo .onnx do Piper")
         self.browse_piper_model_button.clicked.connect(self._browse_piper_model)
         piper_model_row.addWidget(self.browse_piper_model_button)
-        tts_form.addRow("Modelo de Voz (.onnx):", piper_model_row)
+        tts_form.addRow("Modelo Piper (.onnx):", piper_model_row)
+        tts_body.addLayout(tts_form)
 
-        layout.addWidget(tts_group)
+        layout.addWidget(tts_card)
 
-        # Grupo Microfone & Atalho Global
-        audio_group = QGroupBox("Entrada de Áudio e Atalho Global")
-        audio_form = QFormLayout(audio_group)
-        audio_form.setSpacing(8)
+        # ── 4. Entrada de Áudio e Atalho Global ──────────────────────────────
+        audio_card, audio_body = make_noir_card("Entrada de Áudio e Atalho Global")
+        audio_form = _make_form()
 
         dev_row = QHBoxLayout()
+        dev_row.setSpacing(8)
         self.audio_device_combo = QComboBox()
+        self.audio_device_combo.setMinimumHeight(32)
         dev_row.addWidget(self.audio_device_combo, 1)
-        self.refresh_devices_button = QPushButton("Atualizar Dispositivos")
+        self.refresh_devices_button = make_icon_button("refresh", "Atualizar dispositivos de áudio")
         self.refresh_devices_button.clicked.connect(self.refresh_audio_devices)
         dev_row.addWidget(self.refresh_devices_button)
         audio_form.addRow("Microfone:", dev_row)
+
         self.silence_spin = QDoubleSpinBox()
+        self.silence_spin.setMinimumHeight(32)
         self.silence_spin.setRange(0.1, 12.0)
         self.silence_spin.setSingleStep(0.1)
         self.silence_spin.setSuffix(" s")
-        self.silence_spin.setToolTip("Aumente se o Panda interromper suas pausas entre palavras.")
-        audio_form.addRow("Silêncio para encerrar a fala:", self.silence_spin)
+        self.silence_spin.setToolTip("Aumente se a Panda interromper suas pausas entre palavras.")
+        audio_form.addRow("Silêncio para encerrar:", self.silence_spin)
 
         self.hotkey_input = QLineEdit()
+        self.hotkey_input.setMinimumHeight(32)
         self.hotkey_input.setPlaceholderText("Ex.: Ctrl+Alt+Space")
         audio_form.addRow("Atalho Global:", self.hotkey_input)
 
         self.mute_hotkey_input = QLineEdit()
+        self.mute_hotkey_input.setMinimumHeight(32)
         self.mute_hotkey_input.setPlaceholderText("Ex.: Ctrl+Alt+M")
         audio_form.addRow("Atalho Mutar Escuta:", self.mute_hotkey_input)
 
         self.wake_words_input = QLineEdit()
+        self.wake_words_input.setMinimumHeight(32)
         self.wake_words_input.setPlaceholderText("panda, ei panda, ok panda")
         audio_form.addRow("Palavras de Ativação:", self.wake_words_input)
 
         self.wake_word_model_combo = QComboBox()
+        self.wake_word_model_combo.setMinimumHeight(32)
         self.wake_word_model_combo.setEditable(True)
         self.wake_word_model_combo.addItems(["tiny", "base", "small", "medium", "large-v3-turbo"])
         self.wake_word_model_combo.setToolTip("Usado para ouvir Panda e o comando na mesma frase.")
         audio_form.addRow("Modelo Whisper (Ativação):", self.wake_word_model_combo)
+        audio_body.addLayout(audio_form)
 
-        self.wake_word_enabled_checkbox = QCheckBox(
-            "Ativar escuta contínua por palavra de ativação ao iniciar"
-        )
-        audio_form.addRow("", self.wake_word_enabled_checkbox)
+        self.wake_word_enabled_checkbox = ToggleSwitch("")
+        add_noir_kv_row(audio_body, "Ativar escuta contínua ao iniciar", self.wake_word_enabled_checkbox)
 
-        layout.addWidget(audio_group)
+        layout.addWidget(audio_card)
 
-        conversation = QGroupBox("Conversa contínua (Ctrl+Shift+C)")
-        form = QFormLayout(conversation)
-        self.conversation_temporary = QCheckBox("Não salvar a conversa no histórico local")
-        form.addRow(self.conversation_temporary)
+        # ── 5. Conversa contínua ─────────────────────────────────────────────
+        conv_card, conv_body = make_noir_card("Conversa Contínua (Ctrl+Shift+C)")
+        self.conversation_temporary = ToggleSwitch("")
+        add_noir_kv_row(conv_body, "Não salvar a conversa no histórico local", self.conversation_temporary)
+        self.followup_enabled = ToggleSwitch("")
+        add_noir_kv_row(conv_body, "Ouvir após perguntas da Panda por voz", self.followup_enabled)
+        self.followup_context = ToggleSwitch("")
+        add_noir_kv_row(conv_body, "Usar contexto nas respostas complementares", self.followup_context)
+
         self.conversation_timeout = QSpinBox()
+        self.conversation_timeout.setMinimumHeight(32)
+        self.conversation_timeout.setFixedWidth(108)
         self.conversation_timeout.setRange(10, 600)
         self.conversation_timeout.setSuffix(" s")
-        form.addRow("Encerrar após inatividade", self.conversation_timeout)
-        self.followup_enabled = QCheckBox("Ouvir após perguntas da Panda por voz")
-        self.followup_context = QCheckBox("Usar contexto nas respostas complementares")
-        form.addRow(self.followup_enabled)
-        form.addRow(self.followup_context)
+        add_noir_kv_row(conv_body, "Encerrar após inatividade", self.conversation_timeout)
+
         self.followup_wait = QSpinBox()
+        self.followup_wait.setMinimumHeight(32)
+        self.followup_wait.setFixedWidth(108)
         self.followup_wait.setRange(2, 30)
         self.followup_wait.setSuffix(" s")
-        form.addRow("Espera pelo início da fala", self.followup_wait)
+        add_noir_kv_row(conv_body, "Espera pelo início da fala", self.followup_wait)
+
         self.followup_limit = QSpinBox()
+        self.followup_limit.setMinimumHeight(32)
+        self.followup_limit.setFixedWidth(108)
         self.followup_limit.setRange(1, 10)
-        form.addRow("Limite de perguntas consecutivas", self.followup_limit)
+        add_noir_kv_row(conv_body, "Limite de perguntas consecutivas", self.followup_limit)
+
+        roots_lbl = QLabel("Pastas permitidas (uma por linha)")
+        roots_lbl.setStyleSheet("color: #9aa8a3; font-size: 11px; background: transparent; margin-top: 2px;")
+        conv_body.addWidget(roots_lbl)
         self.conversation_roots = QPlainTextEdit()
         self.conversation_roots.setPlaceholderText("Uma pasta por linha. Apague a linha para retirar a permissão.")
         self.conversation_roots.setFixedHeight(86)
-        form.addRow("Pastas permitidas", self.conversation_roots)
-        browse = QPushButton("Adicionar pasta…")
+        conv_body.addWidget(self.conversation_roots)
+
+        roots_btn_row = QHBoxLayout()
+        browse = make_icon_button("folder", "Adicionar pasta permitida…", color="#70f4b1")
         browse.clicked.connect(self._add_conversation_root)
-        form.addRow("", browse)
-        layout.addWidget(conversation)
+        roots_btn_row.addWidget(browse)
+        roots_btn_row.addStretch(1)
+        conv_body.addLayout(roots_btn_row)
 
-        # Grupo Avatar Flutuante e Balões
-        avatar_group = QGroupBox("Avatar Flutuante e Balões de Diálogo")
-        avatar_layout = QVBoxLayout(avatar_group)
-        avatar_layout.setSpacing(6)
+        layout.addWidget(conv_card)
 
-        self.floating_avatar_checkbox = QCheckBox(
-            "Exibir avatar flutuante do Panda no canto da tela"
-        )
-        self.speech_bubbles_checkbox = QCheckBox(
-            "Responder com balões de diálogo no avatar"
-        )
-        self.start_minimized_checkbox = QCheckBox(
-            "Iniciar apenas no avatar/bandeja (ocultar janela principal)"
-        )
-        avatar_layout.addWidget(self.floating_avatar_checkbox)
-        avatar_layout.addWidget(self.speech_bubbles_checkbox)
-        avatar_layout.addWidget(self.start_minimized_checkbox)
+        # ── 6. Avatar Flutuante e Balões ─────────────────────────────────────
+        avatar_card, avatar_body = make_noir_card("Avatar Flutuante e Balões de Diálogo")
+        self.floating_avatar_checkbox = ToggleSwitch("")
+        add_noir_kv_row(avatar_body, "Exibir avatar flutuante no canto da tela", self.floating_avatar_checkbox)
+        self.speech_bubbles_checkbox = ToggleSwitch("")
+        add_noir_kv_row(avatar_body, "Responder com balões de diálogo no avatar", self.speech_bubbles_checkbox)
+        self.start_minimized_checkbox = ToggleSwitch("")
+        add_noir_kv_row(avatar_body, "Iniciar apenas no avatar/bandeja", self.start_minimized_checkbox)
 
-        layout.addWidget(avatar_group)
+        layout.addWidget(avatar_card)
         layout.addStretch(1)
 
         scroll.setWidget(container)
         outer.addWidget(scroll, 1)
 
+        # Barra inferior fixa translúcida
+        sticky_bar = QFrame()
+        sticky_bar.setObjectName("StickyBar")
+        sticky_layout = QVBoxLayout(sticky_bar)
+        sticky_layout.setContentsMargins(22, 10, 22, 12)
+        sticky_layout.setSpacing(8)
+
         self.feedback_label = QLabel("")
         self.feedback_label.setWordWrap(True)
         self.feedback_label.hide()
-        outer.addWidget(self.feedback_label)
+        sticky_layout.addWidget(self.feedback_label)
 
         btn_row = QHBoxLayout()
+        btn_row.setSpacing(10)
+        btn_row.addStretch(1)
+        btn_row.addWidget(make_shortcut_chip("Ctrl+S"), 0, Qt.AlignmentFlag.AlignVCenter)
+
         self.reload_button = QPushButton("Recarregar")
+        self.reload_button.setMinimumHeight(32)
         self.reload_button.clicked.connect(self.load_from_config)
         btn_row.addWidget(self.reload_button)
-        btn_row.addStretch(1)
 
         self.save_button = QPushButton("Salvar Configurações")
         self.save_button.setObjectName("PrimaryButton")
+        self.save_button.setMinimumHeight(32)
         self.save_button.clicked.connect(self.save_settings)
         btn_row.addWidget(self.save_button)
-        outer.addLayout(btn_row)
+        sticky_layout.addLayout(btn_row)
+
+        outer.addWidget(sticky_bar)
 
     def _set_feedback(self, text: str, kind: str = "success") -> None:
         obj_name = {
@@ -618,6 +725,10 @@ class VoiceAISettingsView(QWidget):
         self.audio_device_combo.addItem(f"Configurado ({device_val})", device_val)
         self.audio_device_combo.setCurrentIndex(self.audio_device_combo.count() - 1)
 
+    def _use_auto_thinking(self) -> None:
+        for combo in self.thinking_fields.values():
+            combo.setCurrentIndex(combo.findData("auto"))
+
     def load_from_config(self) -> None:
         cfg = self._orchestrator.config
         self.ollama_url_input.setText(cfg.ollama_base_url)
@@ -628,8 +739,8 @@ class VoiceAISettingsView(QWidget):
         self.gpu_layers.setValue(cfg.ollama_num_gpu)
         for key, field in self.task_fields.items():
             field.setText(cfg.ollama_task_models.get(key, ""))
-        for key, check in self.thinking_fields.items():
-            check.setChecked(cfg.ollama_thinking.get(key, False))
+        for key, combo in self.thinking_fields.items():
+            combo.setCurrentIndex(combo.findData(cfg.ollama_thinking.get(key, "auto")))
         prof_idx = self.vram_profile_combo.findData(str(getattr(cfg, "vram_profile", "balanced")))
         if prof_idx >= 0:
             self.vram_profile_combo.setCurrentIndex(prof_idx)
@@ -766,7 +877,7 @@ class VoiceAISettingsView(QWidget):
             "ollama_num_ctx": self.context_size.value(),
             "ollama_num_gpu": self.gpu_layers.value(),
             "ollama_task_models": {k: f.text().strip() for k, f in self.task_fields.items() if f.text().strip()},
-            "ollama_thinking": {k: f.isChecked() for k, f in self.thinking_fields.items()},
+            "ollama_thinking": {k: f.currentData() for k, f in self.thinking_fields.items()},
             "tts_backend": tts_backend,
             "kokoro_model_path": kokoro_model,
             "kokoro_voices_path": kokoro_voices,

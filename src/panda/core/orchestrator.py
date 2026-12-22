@@ -42,6 +42,9 @@ from panda import writing, writing_input, verification
 from panda.audio.wake_word import normalize_phrase
 from panda.config import PandaConfig, load_effective_config
 from panda.core.context import ContextWindow
+from panda.ai.reasoning import strip_override
+from panda.ai.reasoning_metrics import get_metrics, reset_metrics
+from panda.ai.reasoning_runtime import Turn, current_turn
 from panda.core.multi_step import run_multi_step_interpretation
 from panda.core.task_runner import (
     StepResult,
@@ -244,6 +247,8 @@ def _session_turn(method):
     def run(self, *args, **kwargs):
         if getattr(self._turn, "inside", False):
             return method(self, *args, **kwargs)
+        reset_metrics()
+        token = current_turn.set(Turn(self._cancelled, self.registry.validate_call))
         self._turn.inside = True
         self._turn.generation = self._generation
         self._turn.session = self._session
@@ -266,6 +271,8 @@ def _session_turn(method):
                 self._last_activity = time.monotonic()
             return result
         finally:
+            current_turn.reset(token)
+            reset_metrics()
             self._turn.question = False
             self._turn.inside = False
             self._turn.private = False
@@ -458,6 +465,7 @@ class PandaOrchestrator:
     def _record(self, entry: CommandHistoryEntry) -> int | None:
         if getattr(self._turn, "private", False) or self._cancelled():
             return None
+        entry.reasoning_metrics = get_metrics()
         return self.history_repo.record(entry)
 
     @property
@@ -900,6 +908,10 @@ class PandaOrchestrator:
         started_at: float,
     ) -> PipelineResult:
         cleaned = text.strip()
+        turn = current_turn.get()
+        if turn and not self.dictating:
+            turn.request = cleaned
+            cleaned = strip_override(cleaned) or cleaned
         if not cleaned:
             msg = "Por favor, informe um comando."
             self._set_state(AssistantState.IDLE)

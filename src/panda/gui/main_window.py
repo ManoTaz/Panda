@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import threading
 
-from PySide6.QtCore import Qt, QTimer, Signal, Slot
-from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut
+from PySide6.QtCore import QPointF, QSize, Qt, QTimer, Signal, Slot
+from PySide6.QtGui import QCloseEvent, QColor, QKeySequence, QLinearGradient, QPainter, QRadialGradient, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
+    QListView,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QPushButton,
+    QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -32,7 +36,13 @@ from panda.core.task_runner import TaskStatus
 from panda.gui.floating_avatar import FloatingAvatarWidget
 from panda.gui.hotkey import GlobalHotkeyManager
 from panda.gui.quick_dialogs import QuickInputDialog, TextDisplayDialog
-from panda.gui.theme import build_app_stylesheet, create_panda_icon
+from panda.gui.theme import (
+    apply_windows_backdrop,
+    build_app_stylesheet,
+    create_bamboo_accent_pixmap,
+    create_lucide_icon,
+    create_panda_icon,
+)
 from panda.gui.tray import PandaTrayIcon
 from panda.gui.vision import VisionCapture
 from panda.gui.views import (
@@ -48,6 +58,87 @@ from panda.gui.views import (
 from panda.storage.repositories import MemoriesRepo
 from panda.gui.worker import PipelineWorker
 from panda.tts.kokoro_tts import KokoroTTSEngine
+
+
+class _NoirBackdropWidget(QWidget):
+    """Fundo escuro com halos radiais verde menta suaves atrás dos cards de vidro."""
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        w = float(self.width())
+        h = float(self.height())
+
+        base = QLinearGradient(0.0, 0.0, w, h)
+        base.setColorAt(0.0, QColor("#06090a"))
+        base.setColorAt(0.5, QColor("#0a1010"))
+        base.setColorAt(1.0, QColor("#060809"))
+        painter.fillRect(self.rect(), base)
+
+        orb1 = QRadialGradient(QPointF(w * 0.14, h * 0.14), max(w, h) * 0.56)
+        orb1.setColorAt(0.0, QColor(112, 244, 177, 46))
+        orb1.setColorAt(0.45, QColor(69, 230, 149, 16))
+        orb1.setColorAt(1.0, QColor(0, 0, 0, 0))
+        painter.fillRect(self.rect(), orb1)
+
+        orb2 = QRadialGradient(QPointF(w * 0.86, h * 0.82), max(w, h) * 0.50)
+        orb2.setColorAt(0.0, QColor(69, 230, 149, 36))
+        orb2.setColorAt(0.5, QColor(16, 185, 129, 12))
+        orb2.setColorAt(1.0, QColor(0, 0, 0, 0))
+        painter.fillRect(self.rect(), orb2)
+
+        orb3 = QRadialGradient(QPointF(w * 0.55, h * 0.42), max(w, h) * 0.36)
+        orb3.setColorAt(0.0, QColor(255, 255, 255, 18))
+        orb3.setColorAt(1.0, QColor(0, 0, 0, 0))
+        painter.fillRect(self.rect(), orb3)
+
+        painter.end()
+        super().paintEvent(event)
+
+
+class _TopHeaderFrame(QFrame):
+    """Cabeçalho arrastável para janela sem barra nativa (duplo clique maximiza/restaura)."""
+
+    def __init__(self, window: QMainWindow, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._win = window
+        self._drag_offset = None
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            child = self.childAt(event.position().toPoint())
+            if child is None or isinstance(child, QLabel):
+                wh = self._win.windowHandle()
+                if wh is not None and wh.startSystemMove():
+                    event.accept()
+                    return
+                self._drag_offset = event.globalPosition().toPoint() - self._win.frameGeometry().topLeft()
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._drag_offset is not None and (event.buttons() & Qt.MouseButton.LeftButton):
+            self._win.move(event.globalPosition().toPoint() - self._drag_offset)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        self._drag_offset = None
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            child = self.childAt(event.position().toPoint())
+            if child is None or isinstance(child, QLabel):
+                if self._win.isMaximized():
+                    self._win.showNormal()
+                else:
+                    self._win.showMaximized()
+                event.accept()
+                return
+        super().mouseDoubleClickEvent(event)
 
 
 class MainWindow(QMainWindow):
@@ -96,8 +187,15 @@ class MainWindow(QMainWindow):
 
         self.setWindowTitle("Panda — Assistente de Voz Desktop")
         self.setWindowIcon(create_panda_icon())
+        self.setWindowFlags(self.windowFlags() | Qt.WindowType.FramelessWindowHint)
+        self.setMouseTracking(True)
         self.resize(1060, 700)
         self.setMinimumSize(860, 560)
+        self._glass_active = apply_windows_backdrop(self, enabled=True, style="acrylic")
+        if self._glass_active:
+            app_inst = QApplication.instance()
+            if isinstance(app_inst, QApplication):
+                app_inst.setStyleSheet(build_app_stylesheet(glass=True))
 
         self.vision = VisionCapture(self)
         self.cancel_vision_shortcut = QShortcut(QKeySequence("Esc"), self)
@@ -359,34 +457,116 @@ class MainWindow(QMainWindow):
         self.status_view.response_display.setPlainText("Parada de emergência acionada.")
 
     def _build_ui(self) -> None:
-        central = QWidget()
+        central = _NoirBackdropWidget()
         self.setCentralWidget(central)
-        root = QHBoxLayout(central)
+        root = QVBoxLayout(central)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # Barra lateral compacta
-        sidebar = QFrame()
-        sidebar.setObjectName("SidebarFrame")
-        sidebar.setFixedWidth(210)
-        side_layout = QVBoxLayout(sidebar)
-        side_layout.setContentsMargins(10, 16, 10, 14)
-        side_layout.setSpacing(12)
+        # Top header Noir Sanctuary: pandinha + command bar Ctrl+K + navegação em pílulas + fechar (×)
+        header_frame = _TopHeaderFrame(self)
+        header_frame.setObjectName("TopHeaderFrame")
+        header_layout = QVBoxLayout(header_frame)
+        header_layout.setContentsMargins(14, 11, 14, 9)
+        header_layout.setSpacing(9)
+
+        top_row = QHBoxLayout()
+        top_row.setSpacing(14)
+
+        brand_row = QHBoxLayout()
+        brand_row.setContentsMargins(0, 0, 0, 0)
+        brand_row.setSpacing(10)
+
+        brand_icon = QLabel()
+        brand_icon.setObjectName("BrandIconLabel")
+        brand_icon.setPixmap(create_panda_icon(38).pixmap(38, 38))
+        brand_icon.setFixedSize(38, 38)
+        brand_row.addWidget(brand_icon)
 
         brand_box = QVBoxLayout()
-        brand_box.setContentsMargins(8, 0, 8, 4)
-        brand_box.setSpacing(2)
+        brand_box.setContentsMargins(0, 0, 0, 0)
+        brand_box.setSpacing(0)
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(5)
         brand_title = QLabel("Panda")
         brand_title.setObjectName("BrandTitle")
+        title_row.addWidget(brand_title)
+        bamboo_label = QLabel()
+        bamboo_label.setObjectName("BrandIconLabel")
+        bamboo_label.setPixmap(create_bamboo_accent_pixmap(14))
+        bamboo_label.setFixedSize(14, 14)
+        title_row.addWidget(bamboo_label)
+        title_row.addStretch(1)
+        brand_box.addLayout(title_row)
         brand_sub = QLabel("Assistente Desktop pt-BR")
         brand_sub.setObjectName("BrandSubtitle")
-        brand_box.addWidget(brand_title)
         brand_box.addWidget(brand_sub)
-        side_layout.addLayout(brand_box)
+        brand_row.addLayout(brand_box)
+        top_row.addLayout(brand_row)
+
+        top_row.addStretch(1)
+
+        cmd_shell = QFrame()
+        cmd_shell.setObjectName("CommandBarShell")
+        cmd_shell.setMinimumWidth(280)
+        cmd_shell.setMaximumWidth(460)
+        cmd_shell.setFixedHeight(36)
+        cmd_shell_layout = QHBoxLayout(cmd_shell)
+        cmd_shell_layout.setContentsMargins(12, 0, 8, 0)
+        cmd_shell_layout.setSpacing(6)
+
+        cmd_icon = QLabel()
+        cmd_icon.setPixmap(create_lucide_icon("search", "#70f4b1", 15).pixmap(15, 15))
+        cmd_icon.setFixedSize(16, 16)
+        cmd_icon.setStyleSheet("background: transparent;")
+        cmd_shell_layout.addWidget(cmd_icon)
+
+        self.command_bar = QLineEdit()
+        self.command_bar.setObjectName("GlobalCommandBar")
+        self.command_bar.setPlaceholderText("Pesquisar aba ou executar comando...")
+        self.command_bar.setClearButtonEnabled(True)
+        self.command_bar.returnPressed.connect(self._on_command_bar_submit)
+        cmd_shell_layout.addWidget(self.command_bar, 1)
+
+        cmd_hint = QLabel("Ctrl+K")
+        cmd_hint.setObjectName("ShortcutHint")
+        cmd_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        cmd_hint.setFixedHeight(20)
+        cmd_hint.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        cmd_shell_layout.addWidget(cmd_hint, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        top_row.addWidget(cmd_shell, 2)
+
+        top_row.addStretch(1)
+
+        self.close_window_button = QPushButton()
+        self.close_window_button.setObjectName("WindowCloseButton")
+        self.close_window_button.setIcon(create_lucide_icon("close", "#b7c4bf", 15))
+        self.close_window_button.setToolTip("Fechar")
+        self.close_window_button.setFixedSize(32, 32)
+        self.close_window_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.close_window_button.setStyleSheet(
+            "QPushButton#WindowCloseButton { background: rgba(255, 255, 255, 0.05); "
+            "border: 1px solid rgba(255, 255, 255, 0.10); border-radius: 10px; padding: 0px; }"
+            "QPushButton#WindowCloseButton:hover { background: rgba(248, 113, 113, 0.24); "
+            "border-color: rgba(248, 113, 113, 0.55); }"
+            "QPushButton#WindowCloseButton:pressed { background: rgba(248, 113, 113, 0.36); }"
+        )
+        self.close_window_button.clicked.connect(self.close)
+        top_row.addWidget(self.close_window_button, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        header_layout.addLayout(top_row)
 
         self.nav_list = QListWidget()
-        self.nav_list.setObjectName("SidebarNav")
-        nav_items = [
+        self.nav_list.setObjectName("TopPillNav")
+        self.nav_list.setFlow(QListView.Flow.LeftToRight)
+        self.nav_list.setWrapping(False)
+        self.nav_list.setIconSize(QSize(15, 15))
+        self.nav_list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.nav_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.nav_list.setFixedHeight(36)
+        self._nav_labels = [
             "Status",
             "Aplicativos",
             "Sites",
@@ -396,16 +576,30 @@ class MainWindow(QMainWindow):
             "Voz e IA",
             "Preferências",
         ]
-        for label in nav_items:
-            item = QListWidgetItem(label)
-            item.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self._nav_icon_names = [
+            "status",
+            "apps",
+            "sites",
+            "routines",
+            "knowledge",
+            "history",
+            "voice",
+            "preferences",
+        ]
+        for icon_name, label in zip(self._nav_icon_names, self._nav_labels):
+            item = QListWidgetItem(create_lucide_icon(icon_name, "#9aa8a3", 15), label)
+            item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             self.nav_list.addItem(item)
-        side_layout.addWidget(self.nav_list, 1)
+        header_layout.addWidget(self.nav_list)
 
-        root.addWidget(sidebar)
+        self._command_bar_shortcut = QShortcut(QKeySequence("Ctrl+K"), self)
+        self._command_bar_shortcut.activated.connect(self.command_bar.setFocus)
 
-        # Área principal (7 telas)
+        root.addWidget(header_frame)
+
+        # Área principal (8 telas)
         self.stack = QStackedWidget()
+        self.stack.setObjectName("MainContentArea")
         self.status_view = StatusView()
         self.apps_view = AppsView(self.orchestrator.apps_repo)
         self.sites_view = SitesView(self.orchestrator.sites_repo)
@@ -418,7 +612,7 @@ class MainWindow(QMainWindow):
             MemoriesRepo(self.orchestrator.db),
             self.orchestrator,
         )
-        self.history_view = HistoryView(self.orchestrator.history_repo)
+        self.history_view = HistoryView(self.orchestrator.history_repo, lazy_load=True)
         self.voice_ai_settings_view = VoiceAISettingsView(
             self.orchestrator.settings_repo,
             self.orchestrator,
@@ -444,6 +638,7 @@ class MainWindow(QMainWindow):
         root.addWidget(self.stack, 1)
 
         self.nav_list.setCurrentRow(0)
+        self._refresh_nav_icons(0)
 
     def _connect_signals(self) -> None:
         self.nav_list.currentRowChanged.connect(self._on_nav_changed)
@@ -526,12 +721,37 @@ class MainWindow(QMainWindow):
             )
 
     @Slot(int)
+    def _on_command_bar_submit(self) -> None:
+        query = self.command_bar.text().strip()
+        if not query:
+            return
+        self.command_bar.clear()
+        low = query.casefold()
+        for idx, label in enumerate(self._nav_labels):
+            if label.casefold().startswith(low) or low in label.casefold():
+                self.nav_list.setCurrentRow(idx)
+                return
+        self.nav_list.setCurrentRow(0)
+        self._refresh_nav_icons(0)
+        self.status_view.transcript_label.setText(query)
+        self.submit_text_command(query)
+
+    def _refresh_nav_icons(self, active_index: int) -> None:
+        if not hasattr(self, "_nav_icon_names"):
+            return
+        for idx, icon_name in enumerate(self._nav_icon_names):
+            item = self.nav_list.item(idx)
+            if item is not None:
+                color = "#70f4b1" if idx == active_index else "#9aa8a3"
+                item.setIcon(create_lucide_icon(icon_name, color, 15))
+
     def _on_nav_changed(self, index: int) -> None:
+        self._refresh_nav_icons(index)
         if 0 <= index < self.stack.count():
             self.stack.setCurrentIndex(index)
             current = self.stack.widget(index)
             if current is self.history_view:
-                self.history_view.refresh()
+                self.history_view.refresh_if_dirty()
             elif current is self.apps_view:
                 self.apps_view.refresh()
             elif current is self.sites_view:
@@ -836,6 +1056,7 @@ class MainWindow(QMainWindow):
         self._cancel_followup()
         self._followup_blocked = False
         self.nav_list.setCurrentRow(0)
+        self._refresh_nav_icons(0)
         self.wake_listener.set_paused(True)
         self.worker.submit_voice(speak=not self.orchestrator.silent_mode)
 
@@ -1138,6 +1359,50 @@ class MainWindow(QMainWindow):
         self.apps_view.shutdown()
         self.knowledge_view.shutdown()
         self.worker.shutdown()
+
+    def _edge_at(self, pos) -> Qt.Edge:
+        margin = 6
+        edges = Qt.Edge(0)
+        if pos.x() <= margin:
+            edges |= Qt.Edge.LeftEdge
+        elif pos.x() >= self.width() - margin:
+            edges |= Qt.Edge.RightEdge
+        if pos.y() <= margin:
+            edges |= Qt.Edge.TopEdge
+        elif pos.y() >= self.height() - margin:
+            edges |= Qt.Edge.BottomEdge
+        return edges
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and not self.isMaximized():
+            edges = self._edge_at(event.position().toPoint())
+            if edges != Qt.Edge(0):
+                wh = self.windowHandle()
+                if wh is not None and wh.startSystemResize(edges):
+                    event.accept()
+                    return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if not self.isMaximized():
+            edges = self._edge_at(event.position().toPoint())
+            if edges in (
+                Qt.Edge.LeftEdge | Qt.Edge.TopEdge,
+                Qt.Edge.RightEdge | Qt.Edge.BottomEdge,
+            ):
+                self.setCursor(Qt.CursorShape.SizeFDiagCursor)
+            elif edges in (
+                Qt.Edge.RightEdge | Qt.Edge.TopEdge,
+                Qt.Edge.LeftEdge | Qt.Edge.BottomEdge,
+            ):
+                self.setCursor(Qt.CursorShape.SizeBDiagCursor)
+            elif edges & (Qt.Edge.LeftEdge | Qt.Edge.RightEdge):
+                self.setCursor(Qt.CursorShape.SizeHorCursor)
+            elif edges & (Qt.Edge.TopEdge | Qt.Edge.BottomEdge):
+                self.setCursor(Qt.CursorShape.SizeVerCursor)
+            else:
+                self.unsetCursor()
+        super().mouseMoveEvent(event)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if not self.force_quit and self._minimize_to_tray:

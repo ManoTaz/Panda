@@ -10,6 +10,7 @@ import unicodedata
 
 import httpx
 
+from panda.ai.reasoning_runtime import measure
 from panda.ai.ollama_client import OllamaInterpreter
 from panda.research import parse_query
 
@@ -102,7 +103,7 @@ _SYSTEM = (
 )
 
 
-def _stream(url, payload, timeout, on_chunk):
+def _stream(url, payload, timeout, on_chunk, counts):
     result = ""
     with httpx.Client(trust_env=False, timeout=timeout) as client:
         with client.stream("POST", url, json=payload, follow_redirects=False) as response:
@@ -121,13 +122,15 @@ def _stream(url, payload, timeout, on_chunk):
                         raise RuntimeError("O texto ficou longo demais. Peça uma versão mais curta.")
                     on_chunk(result)
                 if part.get("done") is True:
+                    for key in ("prompt_eval_count", "eval_count"):
+                        counts[key] = part.get(key)
                     if part.get("done_reason") not in (None, "stop") or not result.strip():
                         break
                     return result.strip("\r\n")
     raise RuntimeError("A geração terminou sem um texto completo. Tente novamente.")
 
 
-def _run(url, payload, timeout, on_chunk, cancelled):
+def _run(url, payload, timeout, on_chunk, cancelled, counts):
     # A blocking HTTP read can outlive the editor's cancellation request.
     stop = Event()
     events = Queue()
@@ -139,7 +142,7 @@ def _run(url, payload, timeout, on_chunk, cancelled):
 
     def read():
         try:
-            events.put((True, _stream(url, payload, timeout, publish)))
+            events.put((True, _stream(url, payload, timeout, publish, counts)))
         except Exception as exc:
             events.put((True, exc))
 
@@ -179,15 +182,17 @@ def generate(interpreter, request: WritingRequest, *, original="", evidence="", 
         raise RuntimeError("Selecione um trecho de até 16 mil caracteres.")
     data = {"pedido": request.instruction, "tema": request.query, "original": original,
             "fontes": evidence, "ajuste": revision}
+    decision = interpreter.decision("writing", revision or request.instruction)
     payload = {
-        "model": interpreter.model_for("writing"), "stream": True, "think": interpreter.thinking_for("writing"),
+        "model": interpreter.model_for("writing"), "stream": True, "think": decision.think,
         "messages": [{"role": "system", "content": _SYSTEM},
                      {"role": "user", "content": json.dumps(data, ensure_ascii=False)}],
         "options": {**interpreter._build_options(), "num_predict": 4096, "temperature": 0.25 if original or evidence else 0.7},
     }
     seconds = 120 if original or revision else 180
     try:
-        return _run(interpreter.base_url + "/api/chat", payload, seconds, on_chunk, cancelled)
+        with measure("writing", payload, decision.reason) as counts:
+            return _run(interpreter.base_url + "/api/chat", payload, seconds, on_chunk, cancelled, counts)
     except (TimeoutError, httpx.TimeoutException) as exc:
         raise RuntimeError(f"O modelo não terminou a escrita em {seconds} segundos.") from exc
     except (httpx.HTTPError, ValueError) as exc:

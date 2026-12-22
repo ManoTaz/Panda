@@ -117,6 +117,10 @@ def resolve_vram_profile(profile: str) -> dict[str, Any]:
     }
 
 
+THINKING_TASKS = ("chat", "plan", "writing", "vision", "research")
+ThinkingMode = Literal["auto", "always", "never"]
+
+
 def default_data_dir() -> Path:
     """Resolve o diretório padrão de dados do usuário."""
     env_dir = os.environ.get("PANDA_DATA_DIR", "").strip()
@@ -142,7 +146,9 @@ class PandaConfig(BaseModel):
     ollama_model: str = "gemma4:e4b"
     ollama_timeout_s: float = Field(default=30.0, gt=0)
     ollama_task_models: dict[str, str] = Field(default_factory=dict)
-    ollama_thinking: dict[str, bool] = Field(default_factory=dict)
+    ollama_thinking: dict[str, ThinkingMode] = Field(
+        default_factory=lambda: dict.fromkeys(THINKING_TASKS, "auto")
+    )
     vram_profile: Literal["balanced", "gpu_max", "cpu_only", "auto", "custom"] = "auto"
     ollama_num_gpu: int = Field(default=-1, ge=-1, le=200)
     ollama_num_ctx: int = Field(default=16384, ge=2048, le=65536)
@@ -224,6 +230,19 @@ class PandaConfig(BaseModel):
         default_factory=lambda: ["code.exe", "ruby.exe", "notepad.exe", "obsidian.exe"]
     )
     confirmation_ttl_seconds: int = Field(default=60, ge=1)
+
+    @field_validator("ollama_thinking", mode="before")
+    @classmethod
+    def _migrate_thinking_modes(cls, value: Any) -> Any:
+        """Preserve explicit choices saved by the previous checkbox UI."""
+        if not isinstance(value, dict):
+            return value
+        modes = dict.fromkeys(THINKING_TASKS, "auto")
+        for key, mode in value.items():
+            if isinstance(mode, bool):
+                mode = "always" if mode else "never"
+            modes[key] = mode
+        return modes
 
     @model_validator(mode="before")
     @classmethod

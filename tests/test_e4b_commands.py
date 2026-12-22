@@ -24,11 +24,10 @@ def test_repeated_music_label_is_never_executed_as_text():
     result = client.interpret(ctx, [{"function": {"name": "play_music"}}])
     assert isinstance(result, ExecuteActions)
     assert result.calls[0].arguments == {"query": "Foo Fighters"}
-    assert len(seen) == 2
+    assert [p["think"] for p in seen] == [False, True]
     for payload in seen:
         assert payload["model"] == "gemma4:e4b"
         assert payload["options"]["num_ctx"] == 16384
-        assert payload["think"] is False
         assert all("[Ações:" not in m["content"] for m in payload["messages"])
         assert payload["messages"][-1]["content"] == ctx.user_text
 

@@ -610,6 +610,7 @@ class HistoryRepo:
             assistant_response=str(row["assistant_response"]),
             error_message=row["error_message"],
             duration_ms=int(row["duration_ms"]),
+            reasoning_metrics=json.loads(row["reasoning_json"]),
         )
 
     def record(self, entry: CommandHistoryEntry) -> int:
@@ -621,9 +622,9 @@ class HistoryRepo:
                 INSERT INTO command_history (
                     created_at, source, raw_input, transcript, actions_json,
                     status, confirmation_state, assistant_response,
-                    error_message, duration_ms
+                    error_message, duration_ms, reasoning_json
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     created_at,
@@ -636,6 +637,7 @@ class HistoryRepo:
                     entry.assistant_response,
                     entry.error_message,
                     int(entry.duration_ms),
+                    json.dumps(entry.reasoning_metrics, ensure_ascii=False),
                 ),
             )
             return int(cur.lastrowid)
@@ -714,6 +716,76 @@ class HistoryRepo:
         with self._db.transaction() as conn:
             rows = conn.execute(sql, tuple(params)).fetchall()
         return [self._row_to_model(row) for row in rows]
+
+    def list_recent_summaries(
+        self,
+        limit: int = 50,
+        *,
+        offset: int = 0,
+        status: str | None = None,
+        search: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Retorna projeção leve do histórico sem carregar respostas ou métricas completas."""
+        safe_limit = max(1, min(int(limit), 1000))
+        safe_offset = max(0, int(offset))
+        clauses: list[str] = []
+        params: list[Any] = []
+
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if search:
+            like_term = f"%{search.strip()}%"
+            clauses.append(
+                "(raw_input LIKE ? OR COALESCE(transcript, '') LIKE ? OR assistant_response LIKE ?)"
+            )
+            params.extend([like_term, like_term, like_term])
+
+        sql = (
+            "SELECT id, created_at, source, "
+            "SUBSTR(COALESCE(raw_input, ''), 1, 200) AS raw_input, "
+            "SUBSTR(COALESCE(transcript, ''), 1, 200) AS transcript, "
+            "actions_json, status, confirmation_state, "
+            "SUBSTR(COALESCE(error_message, ''), 1, 200) AS error_message, "
+            "duration_ms FROM command_history"
+        )
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY id DESC LIMIT ? OFFSET ?"
+        params.extend([safe_limit, safe_offset])
+
+        with self._db.transaction() as conn:
+            rows = conn.execute(sql, tuple(params)).fetchall()
+
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            actions_raw = row["actions_json"]
+            action_names = ""
+            if actions_raw:
+                try:
+                    parsed = json.loads(actions_raw)
+                    if isinstance(parsed, list):
+                        action_names = ", ".join(
+                            str(a.get("name", ""))
+                            for a in parsed
+                            if isinstance(a, dict) and a.get("name")
+                        )
+                except (TypeError, ValueError):
+                    action_names = ""
+            results.append(
+                {
+                    "id": int(row["id"]),
+                    "created_at": str(row["created_at"] or ""),
+                    "source": str(row["source"] or ""),
+                    "preview": str(row["raw_input"] or row["transcript"] or "").replace("\n", " "),
+                    "actions": action_names or "—",
+                    "status": str(row["status"] or ""),
+                    "confirmation_state": str(row["confirmation_state"] or ""),
+                    "error_message": str(row["error_message"] or "").replace("\n", " "),
+                    "duration_ms": int(row["duration_ms"] or 0),
+                }
+            )
+        return results
 
 
 class MemoriesRepo:

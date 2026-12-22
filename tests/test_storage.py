@@ -30,11 +30,11 @@ def test_migrations_are_idempotent_and_create_expected_tables(panda_config: Pand
 
         db.initialize()
         first_applied = db.applied_migrations()
-        assert first_applied == [1, 2, 3, 4]
+        assert first_applied == [1, 2, 3, 4, 5]
 
         # Re-running initialize() must not fail or duplicate migration rows
         db.initialize()
-        assert db.applied_migrations() == [1, 2, 3, 4]
+        assert db.applied_migrations() == [1, 2, 3, 4, 5]
 
         with db.transaction() as conn:
             tables = {
@@ -88,7 +88,7 @@ def test_upgrade_existing_v1(panda_config, has_target, has_memories):
         db.close()
         db.initialize()
         db.initialize()
-        assert db.applied_migrations() == [1, 2, 3, 4]
+        assert db.applied_migrations() == [1, 2, 3, 4, 5]
         assert SettingsRepo(db).get("wake_word_enabled") is True
         assert [m.content for m in MemoriesRepo(db).list_all()] == (["Preservar"] if has_memories else [])
         with db.transaction() as conn:

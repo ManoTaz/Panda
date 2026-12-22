@@ -23,7 +23,7 @@ def _make_repo(tmp_path: Path) -> tuple[DatabaseManager, FocusRepo]:
 def test_focus_session_persistence_and_summary(tmp_path: Path):
     db, repo = _make_repo(tmp_path)
     try:
-        assert db.applied_migrations() == [1, 2, 3, 4]
+        assert db.applied_migrations() == [1, 2, 3, 4, 5]
         now = [0.0]
         svc = FocusModeService(focus_repo=repo, config=PandaConfig(), clock=lambda: now[0])
         svc.start_session("Estudar Godot", duration_minutes=1)

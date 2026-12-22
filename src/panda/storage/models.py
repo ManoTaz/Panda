@@ -107,3 +107,4 @@ class CommandHistoryEntry(BaseModel):
     assistant_response: str = ""
     error_message: str | None = None
     duration_ms: int = 0
+    reasoning_metrics: list[dict[str, Any]] = Field(default_factory=list)

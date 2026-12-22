@@ -31,6 +31,13 @@ from PySide6.QtWidgets import (
 )
 
 from panda.core.orchestrator import PandaOrchestrator
+from panda.gui.theme import (
+    ToggleSwitch,
+    add_noir_kv_row,
+    configure_transparent_scroll_area,
+    make_icon_button,
+    make_noir_card,
+)
 from panda.services.knowledge_base import KnowledgeBaseIndex, KnowledgeSyncStats
 from panda.storage.models import MemoryEntry
 from panda.storage.repositories import MemoriesRepo, SettingsRepo
@@ -127,36 +134,43 @@ class KnowledgeView(QWidget):
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(20, 20, 20, 20)
-        outer.setSpacing(12)
-
-        title = QLabel("Conhecimento e Memória")
-        title.setObjectName("PageTitle")
-        outer.addWidget(title)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         container = QWidget()
+        configure_transparent_scroll_area(scroll, container, "Knowledge")
+
         layout = QVBoxLayout(container)
-        layout.setContentsMargins(0, 0, 6, 0)
+        layout.setContentsMargins(22, 16, 22, 16)
         layout.setSpacing(14)
 
+        list_style = (
+            "QListWidget { background-color: #090d0c; border: 1px solid rgba(255, 255, 255, 0.10); "
+            "border-radius: 10px; padding: 4px; }"
+            "QListWidget::item { padding: 6px 9px; border-radius: 6px; }"
+            "QListWidget::item:selected { background-color: rgba(112, 244, 177, 0.16); color: #f3f6f5; }"
+        )
+
         # 1. Pastas Autorizadas
-        folders_group = QGroupBox("Pastas Autorizadas")
-        folders_layout = QVBoxLayout(folders_group)
-        folders_layout.setSpacing(8)
+        folders_card, folders_body = make_noir_card("Pastas Autorizadas")
 
         self.folders_list = QListWidget()
         self.folders_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.folders_list.setMinimumHeight(110)
-        folders_layout.addWidget(self.folders_list)
+        self.folders_list.setMinimumHeight(104)
+        self.folders_list.setStyleSheet(list_style)
+        folders_body.addWidget(self.folders_list)
 
         folders_btns = QHBoxLayout()
-        self.add_folder_button = QPushButton("Adicionar pasta...")
+        folders_btns.setSpacing(8)
+        self.add_folder_button = make_icon_button("folder", "Adicionar pasta autorizada...", color="#70f4b1", size=(34, 32))
         self.add_folder_button.clicked.connect(self._on_add_folder_clicked)
         folders_btns.addWidget(self.add_folder_button)
 
         self.remove_folders_button = QPushButton("Remover selecionadas")
+        self.remove_folders_button.setMinimumHeight(32)
         self.remove_folders_button.clicked.connect(self.remove_selected_folders)
         folders_btns.addWidget(self.remove_folders_button)
         folders_btns.addStretch(1)
@@ -164,68 +178,81 @@ class KnowledgeView(QWidget):
         self.folders_count_label = QLabel("0 / 16 pastas")
         self.folders_count_label.setObjectName("MutedLabel")
         folders_btns.addWidget(self.folders_count_label)
-        folders_layout.addLayout(folders_btns)
-        layout.addWidget(folders_group)
+        folders_body.addLayout(folders_btns)
+        layout.addWidget(folders_card)
 
         # 2. Base de Conhecimento Local
-        kb_group = QGroupBox("Base de Conhecimento Local (SQLite FTS5)")
-        kb_layout = QVBoxLayout(kb_group)
-        kb_layout.setSpacing(8)
+        kb_card, kb_body = make_noir_card("Base de Conhecimento Local (SQLite FTS5)")
 
-        self.kb_enabled_checkbox = QCheckBox("Ativar Base de Conhecimento local")
+        self.kb_enabled_checkbox = ToggleSwitch("")
         self.kb_enabled_checkbox.toggled.connect(self._on_kb_toggled)
-        kb_layout.addWidget(self.kb_enabled_checkbox)
+        add_noir_kv_row(kb_body, "Ativar Base de Conhecimento local", self.kb_enabled_checkbox)
 
         kb_row = QHBoxLayout()
+        kb_row.setSpacing(10)
         self.reindex_button = QPushButton("Reindexar agora")
+        self.reindex_button.setMinimumHeight(32)
         self.reindex_button.clicked.connect(self.start_reindex)
         kb_row.addWidget(self.reindex_button)
 
         self.kb_status_label = QLabel("0 arquivos indexados")
         self.kb_status_label.setObjectName("MutedLabel")
         kb_row.addWidget(self.kb_status_label, 1)
-        kb_layout.addLayout(kb_row)
-        layout.addWidget(kb_group)
+        kb_body.addLayout(kb_row)
+        layout.addWidget(kb_card)
 
         # 3. Memória de Longo Prazo
-        mem_group = QGroupBox("Memória de Longo Prazo (cofre)")
-        mem_layout = QVBoxLayout(mem_group)
-        mem_layout.setSpacing(8)
+        mem_card, mem_body = make_noir_card("Memória de Longo Prazo (Cofre)")
 
         self.mem_search_input = QLineEdit()
+        self.mem_search_input.setMinimumHeight(34)
+        self.mem_search_input.setClearButtonEnabled(True)
         self.mem_search_input.setPlaceholderText("Buscar memórias por título, conteúdo ou categoria...")
         self.mem_search_input.textChanged.connect(self.refresh_memories)
-        mem_layout.addWidget(self.mem_search_input)
+        mem_body.addWidget(self.mem_search_input)
 
         self.memories_table = QTableWidget(0, 4)
         self.memories_table.setHorizontalHeaderLabels(["ID", "Categoria", "Título", "Conteúdo"])
         self.memories_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.memories_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.memories_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.memories_table.setAlternatingRowColors(True)
+        self.memories_table.setShowGrid(False)
+        self.memories_table.verticalHeader().setVisible(False)
+        self.memories_table.verticalHeader().setDefaultSectionSize(34)
+        self.memories_table.setStyleSheet(
+            "QTableWidget { background-color: #090d0c; border: 1px solid rgba(255, 255, 255, 0.09); "
+            "border-radius: 10px; }"
+            "QTableWidget::item { padding: 6px 9px; }"
+            "QTableWidget::item:selected { background-color: rgba(112, 244, 177, 0.16); color: #f3f6f5; }"
+        )
         self.memories_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         self.memories_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         self.memories_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         self.memories_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         self.memories_table.setMinimumHeight(180)
-        mem_layout.addWidget(self.memories_table)
+        mem_body.addWidget(self.memories_table)
 
         mem_btns = QHBoxLayout()
+        mem_btns.setSpacing(8)
         self.new_memory_button = QPushButton("Nova memória")
         self.new_memory_button.setObjectName("PrimaryButton")
+        self.new_memory_button.setMinimumHeight(32)
         self.new_memory_button.clicked.connect(self._on_new_memory_clicked)
         mem_btns.addWidget(self.new_memory_button)
 
-        self.edit_memory_button = QPushButton("Editar")
+        self.edit_memory_button = make_icon_button("edit", "Editar memória selecionada", size=(34, 32))
         self.edit_memory_button.clicked.connect(self._on_edit_memory_clicked)
         mem_btns.addWidget(self.edit_memory_button)
 
         mem_btns.addStretch(1)
         self.delete_memories_button = QPushButton("Excluir selecionadas")
         self.delete_memories_button.setObjectName("DangerButton")
+        self.delete_memories_button.setMinimumHeight(32)
         self.delete_memories_button.clicked.connect(self.delete_selected_memories)
         mem_btns.addWidget(self.delete_memories_button)
-        mem_layout.addLayout(mem_btns)
-        layout.addWidget(mem_group, 1)
+        mem_body.addLayout(mem_btns)
+        layout.addWidget(mem_card, 1)
 
         scroll.setWidget(container)
         outer.addWidget(scroll, 1)

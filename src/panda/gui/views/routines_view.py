@@ -25,6 +25,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from panda.gui.theme import (
+    ToggleSwitch,
+    add_noir_kv_row,
+    make_icon_button,
+    make_noir_card,
+)
 from panda.registry.registry import FunctionRegistry
 from panda.registry.schema import ActionNotFoundError, ActionValidationError
 from panda.storage.models import Routine, RoutineStep
@@ -53,32 +59,39 @@ class RoutinesView(QWidget):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(20, 20, 20, 20)
+        root.setContentsMargins(22, 16, 22, 16)
         root.setSpacing(12)
 
-        header = QHBoxLayout()
-        title = QLabel("Editor de Rotinas")
-        title.setObjectName("PageTitle")
-        header.addWidget(title)
-        header.addStretch(1)
-
-        self.refresh_button = QPushButton("Atualizar")
-        self.refresh_button.clicked.connect(self.refresh)
-        header.addWidget(self.refresh_button)
-        root.addLayout(header)
-
         splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setHandleWidth(12)
+        splitter.setChildrenCollapsible(False)
+        splitter.setStyleSheet(
+            "QSplitter { background: transparent; }"
+            "QSplitter::handle { background: transparent; width: 12px; }"
+            "QSplitter::handle:hover { background: rgba(112, 244, 177, 0.20); border-radius: 4px; }"
+        )
 
         # Painel esquerdo: lista de rotinas
-        left_panel = QFrame()
-        left_panel.setObjectName("CardFrame")
-        left_layout = QVBoxLayout(left_panel)
-        left_layout.setContentsMargins(12, 12, 12, 12)
-        left_layout.setSpacing(8)
+        left_panel, left_body = make_noir_card(margins=(16, 14, 16, 14), spacing=10)
+        left_header = QHBoxLayout()
+        left_title = QLabel("ROTINAS")
+        left_title.setStyleSheet(
+            "font-size: 11px; font-weight: 700; letter-spacing: 0.9px; "
+            "color: #70f4b1; background: transparent;"
+        )
+        left_header.addWidget(left_title)
+        left_header.addStretch(1)
+        self.refresh_button = make_icon_button("refresh", "Atualizar rotinas", size=(30, 28))
+        self.refresh_button.clicked.connect(self.refresh)
+        left_header.addWidget(self.refresh_button)
+        left_body.addLayout(left_header)
 
-        left_title = QLabel("Rotinas Cadastradas")
-        left_title.setStyleSheet("font-weight: 600; background: transparent;")
-        left_layout.addWidget(left_title)
+        table_style = (
+            "QTableWidget { background-color: #090d0c; border: 1px solid rgba(255, 255, 255, 0.09); "
+            "border-radius: 10px; }"
+            "QTableWidget::item { padding: 6px 9px; }"
+            "QTableWidget::item:selected { background-color: rgba(112, 244, 177, 0.16); color: #f3f6f5; }"
+        )
 
         self.routines_table = QTableWidget(0, 3)
         self.routines_table.setHorizontalHeaderLabels(["Nome", "Ativa", "Passos"])
@@ -86,46 +99,54 @@ class RoutinesView(QWidget):
         self.routines_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.routines_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.routines_table.setAlternatingRowColors(True)
+        self.routines_table.setShowGrid(False)
+        self.routines_table.verticalHeader().setVisible(False)
+        self.routines_table.verticalHeader().setDefaultSectionSize(34)
+        self.routines_table.setStyleSheet(table_style)
         self.routines_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.routines_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         self.routines_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         self.routines_table.itemSelectionChanged.connect(self._on_routine_selected)
-        left_layout.addWidget(self.routines_table, 1)
+        left_body.addWidget(self.routines_table, 1)
 
         splitter.addWidget(left_panel)
 
         # Painel direito: editor de rotina e passos
-        right_panel = QFrame()
-        right_panel.setObjectName("CardFrame")
-        right_layout = QVBoxLayout(right_panel)
-        right_layout.setContentsMargins(14, 12, 14, 12)
-        right_layout.setSpacing(10)
+        right_panel, right_body = make_noir_card("Editor de Rotina", margins=(18, 15, 18, 15), spacing=10)
 
         form = QFormLayout()
         form.setSpacing(8)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
 
         self.name_input = QLineEdit()
+        self.name_input.setMinimumHeight(32)
         self.name_input.setPlaceholderText("Ex.: Modo Trabalho")
-        form.addRow("Nome da Rotina:", self.name_input)
+        form.addRow("Nome:", self.name_input)
 
         self.description_input = QLineEdit()
+        self.description_input.setMinimumHeight(32)
         self.description_input.setPlaceholderText("Descrição opcional da rotina")
         form.addRow("Descrição:", self.description_input)
 
         self.triggers_input = QLineEdit()
-        self.triggers_input.setPlaceholderText("Frases-gatilho separadas por vírgula (ex.: iniciar trabalho, hora de trabalhar)")
-        form.addRow("Frases-Gatilho:", self.triggers_input)
+        self.triggers_input.setMinimumHeight(32)
+        self.triggers_input.setPlaceholderText("Frases-gatilho separadas por vírgula (ex.: iniciar trabalho)")
+        form.addRow("Gatilhos:", self.triggers_input)
 
-        self.enabled_checkbox = QCheckBox("Rotina habilitada")
+        right_body.addLayout(form)
+
+        self.enabled_checkbox = ToggleSwitch("")
         self.enabled_checkbox.setChecked(True)
-        form.addRow("Status:", self.enabled_checkbox)
-
-        right_layout.addLayout(form)
+        add_noir_kv_row(right_body, "Rotina habilitada", self.enabled_checkbox)
 
         # Tabela de passos ordenados
-        steps_caption = QLabel("Passos da Rotina (em ordem)")
-        steps_caption.setStyleSheet("font-weight: 600; background: transparent;")
-        right_layout.addWidget(steps_caption)
+        steps_caption = QLabel("PASSOS DA ROTINA")
+        steps_caption.setStyleSheet(
+            "font-size: 11px; font-weight: 700; letter-spacing: 0.7px; "
+            "color: #9aa8a3; background: transparent; margin-top: 4px;"
+        )
+        right_body.addWidget(steps_caption)
 
         self.steps_table = QTableWidget(0, 3)
         self.steps_table.setHorizontalHeaderLabels(["Ação", "Argumentos (JSON)", "Continuar se falhar"])
@@ -133,19 +154,25 @@ class RoutinesView(QWidget):
         self.steps_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.steps_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.steps_table.setAlternatingRowColors(True)
+        self.steps_table.setShowGrid(False)
+        self.steps_table.verticalHeader().setVisible(False)
+        self.steps_table.verticalHeader().setDefaultSectionSize(32)
+        self.steps_table.setStyleSheet(table_style)
         self.steps_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         self.steps_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.steps_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         self.steps_table.itemSelectionChanged.connect(self._on_step_selected)
-        right_layout.addWidget(self.steps_table, 1)
+        right_body.addWidget(self.steps_table, 1)
 
         # Construtor de passo
         step_form = QFormLayout()
-        step_form.setSpacing(6)
+        step_form.setSpacing(7)
+        step_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
 
         self.action_combo = QComboBox()
+        self.action_combo.setMinimumHeight(32)
         self.action_combo.currentIndexChanged.connect(self._on_action_combo_changed)
-        step_form.addRow("Ação do Passo:", self.action_combo)
+        step_form.addRow("Ação:", self.action_combo)
 
         self.action_hint_label = QLabel("")
         self.action_hint_label.setObjectName("MutedLabel")
@@ -154,57 +181,66 @@ class RoutinesView(QWidget):
 
         self.step_args_input = QPlainTextEdit()
         self.step_args_input.setPlainText("{}")
-        self.step_args_input.setMaximumHeight(76)
-        step_form.addRow("JSON Argumentos:", self.step_args_input)
+        self.step_args_input.setMaximumHeight(68)
+        step_form.addRow("JSON:", self.step_args_input)
 
-        self.continue_on_error_checkbox = QCheckBox("Continuar para o próximo passo mesmo em caso de erro")
-        step_form.addRow("", self.continue_on_error_checkbox)
+        right_body.addLayout(step_form)
 
-        right_layout.addLayout(step_form)
+        self.continue_on_error_checkbox = ToggleSwitch("")
+        add_noir_kv_row(right_body, "Continuar mesmo em caso de erro", self.continue_on_error_checkbox)
 
         step_btns = QHBoxLayout()
-        self.add_step_button = QPushButton("Adicionar Passo")
+        step_btns.setSpacing(6)
+        self.add_step_button = QPushButton("Adicionar")
+        self.add_step_button.setMinimumHeight(30)
         self.add_step_button.clicked.connect(self.add_step)
         step_btns.addWidget(self.add_step_button)
 
-        self.update_step_button = QPushButton("Atualizar Passo")
+        self.update_step_button = QPushButton("Atualizar")
+        self.update_step_button.setMinimumHeight(30)
         self.update_step_button.clicked.connect(self.update_selected_step)
         step_btns.addWidget(self.update_step_button)
 
-        self.move_up_button = QPushButton("Subir")
+        self.move_up_button = make_icon_button("arrow_up", "Mover passo para cima", size=(30, 30))
         self.move_up_button.clicked.connect(lambda: self.move_step(-1))
         step_btns.addWidget(self.move_up_button)
 
-        self.move_down_button = QPushButton("Descer")
+        self.move_down_button = make_icon_button("arrow_down", "Mover passo para baixo", size=(30, 30))
         self.move_down_button.clicked.connect(lambda: self.move_step(1))
         step_btns.addWidget(self.move_down_button)
 
+        step_btns.addStretch(1)
         self.remove_step_button = QPushButton("Remover Passo")
+        self.remove_step_button.setMinimumHeight(30)
         self.remove_step_button.clicked.connect(self.remove_selected_step)
         step_btns.addWidget(self.remove_step_button)
-        right_layout.addLayout(step_btns)
+        right_body.addLayout(step_btns)
 
         self.feedback_label = QLabel("")
         self.feedback_label.setWordWrap(True)
         self.feedback_label.hide()
-        right_layout.addWidget(self.feedback_label)
+        right_body.addWidget(self.feedback_label)
 
         routine_btns = QHBoxLayout()
+        routine_btns.setSpacing(8)
         self.new_button = QPushButton("Nova Rotina")
+        self.new_button.setMinimumHeight(32)
         self.new_button.clicked.connect(self.clear_form)
         routine_btns.addWidget(self.new_button)
         routine_btns.addStretch(1)
 
         self.delete_button = QPushButton("Excluir Rotina")
         self.delete_button.setObjectName("DangerButton")
+        self.delete_button.setMinimumHeight(32)
         self.delete_button.clicked.connect(self.delete_selected)
         routine_btns.addWidget(self.delete_button)
 
         self.save_button = QPushButton("Salvar Rotina")
         self.save_button.setObjectName("PrimaryButton")
+        self.save_button.setMinimumHeight(32)
         self.save_button.clicked.connect(self.save_routine)
         routine_btns.addWidget(self.save_button)
-        right_layout.addLayout(routine_btns)
+        right_body.addLayout(routine_btns)
 
         splitter.addWidget(right_panel)
         splitter.setSizes([280, 560])

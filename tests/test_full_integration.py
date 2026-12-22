@@ -119,7 +119,7 @@ def test_build_orchestrator_registers_all_actions_and_cli_gui_bootstrap(
             "focus",
             "reminders",
         }
-        assert db.applied_migrations() == [1, 2, 3, 4]
+        assert db.applied_migrations() == [1, 2, 3, 4, 5]
     finally:
         db.close()
 

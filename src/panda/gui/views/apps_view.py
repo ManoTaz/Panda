@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from panda.gui.theme import make_icon_button, make_noir_card
 from panda.registry.security import is_blocked_shell_interpreter
 from panda.services.app_discovery import AppDiscoveryService
 from panda.storage.models import RegisteredApp
@@ -67,34 +68,32 @@ class AppsView(QWidget):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(20, 20, 20, 20)
+        root.setContentsMargins(22, 16, 22, 16)
         root.setSpacing(12)
 
-        header = QHBoxLayout()
-        title = QLabel("Aplicativos Cadastrados")
-        title.setObjectName("PageTitle")
-        header.addWidget(title)
-        header.addStretch(1)
+        # Card principal: busca + ações + tabela limpa
+        list_card, list_body = make_noir_card(margins=(16, 14, 16, 14), spacing=10)
 
-        self.discover_button = QPushButton("Detectar Aplicativos Instalados")
-        self.discover_button.setObjectName("PrimaryButton")
-        self.discover_button.clicked.connect(self.start_discovery)
-        header.addWidget(self.discover_button)
-        root.addLayout(header)
-
-        # Filtro de busca
         search_row = QHBoxLayout()
+        search_row.setSpacing(8)
         self.search_input = QLineEdit()
+        self.search_input.setMinimumHeight(34)
+        self.search_input.setClearButtonEnabled(True)
         self.search_input.setPlaceholderText("Filtrar aplicativos por nome, apelido ou executável...")
         self.search_input.textChanged.connect(self._render_table)
         search_row.addWidget(self.search_input, 1)
 
-        self.refresh_button = QPushButton("Atualizar")
+        self.refresh_button = make_icon_button("refresh", "Atualizar lista de aplicativos", size=(34, 34))
         self.refresh_button.clicked.connect(self.refresh)
         search_row.addWidget(self.refresh_button)
-        root.addLayout(search_row)
 
-        # Tabela
+        self.discover_button = QPushButton("Detectar instalados")
+        self.discover_button.setObjectName("PrimaryButton")
+        self.discover_button.setMinimumHeight(34)
+        self.discover_button.clicked.connect(self.start_discovery)
+        search_row.addWidget(self.discover_button)
+        list_body.addLayout(search_row)
+
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(
             ["Nome", "Executável", "Apelidos", "Argumentos", "Origem"]
@@ -103,6 +102,15 @@ class AppsView(QWidget):
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(34)
+        self.table.setStyleSheet(
+            "QTableWidget { background-color: #090d0c; border: 1px solid rgba(255, 255, 255, 0.09); "
+            "border-radius: 10px; }"
+            "QTableWidget::item { padding: 6px 9px; }"
+            "QTableWidget::item:selected { background-color: rgba(112, 244, 177, 0.16); color: #f3f6f5; }"
+        )
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
@@ -112,48 +120,55 @@ class AppsView(QWidget):
         self._delete_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Delete), self.table)
         self._delete_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
         self._delete_shortcut.activated.connect(self.delete_selected)
-        root.addWidget(self.table, 1)
+        list_body.addWidget(self.table, 1)
 
-        # Formulário CRUD
-        form_card = QFrame()
-        form_card.setObjectName("CardFrame")
-        form_outer = QVBoxLayout(form_card)
-        form_outer.setContentsMargins(14, 12, 14, 12)
-        form_outer.setSpacing(10)
+        root.addWidget(list_card, 1)
+
+        # Formulário CRUD em card escuro com folha de bambu
+        form_card, form_body = make_noir_card("Detalhes do Aplicativo")
 
         form = QFormLayout()
-        form.setSpacing(8)
+        form.setSpacing(9)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
 
         self.name_input = QLineEdit()
+        self.name_input.setMinimumHeight(32)
         self.name_input.setPlaceholderText("Ex.: Spotify")
         form.addRow("Nome:", self.name_input)
 
         exe_row = QHBoxLayout()
+        exe_row.setSpacing(8)
         self.exe_input = QLineEdit()
+        self.exe_input.setMinimumHeight(32)
         self.exe_input.setPlaceholderText(r"Ex.: C:\Users\...\Spotify.exe")
         exe_row.addWidget(self.exe_input, 1)
-        self.browse_button = QPushButton("Procurar...")
+        self.browse_button = make_icon_button("folder", "Procurar executável...", size=(34, 32))
         self.browse_button.clicked.connect(self._browse_executable)
         exe_row.addWidget(self.browse_button)
         form.addRow("Executável:", exe_row)
 
         self.aliases_input = QLineEdit()
+        self.aliases_input.setMinimumHeight(32)
         self.aliases_input.setPlaceholderText("Separados por vírgula (ex.: musica, player)")
         form.addRow("Apelidos:", self.aliases_input)
 
         self.args_input = QLineEdit()
+        self.args_input.setMinimumHeight(32)
         self.args_input.setPlaceholderText("Argumentos opcionais (ex.: --minimized)")
         form.addRow("Argumentos:", self.args_input)
 
-        form_outer.addLayout(form)
+        form_body.addLayout(form)
 
         self.feedback_label = QLabel("")
         self.feedback_label.setWordWrap(True)
         self.feedback_label.hide()
-        form_outer.addWidget(self.feedback_label)
+        form_body.addWidget(self.feedback_label)
 
         btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
         self.new_button = QPushButton("Novo")
+        self.new_button.setMinimumHeight(32)
         self.new_button.clicked.connect(self.clear_form)
         btn_row.addWidget(self.new_button)
 
@@ -161,14 +176,16 @@ class AppsView(QWidget):
 
         self.delete_button = QPushButton("Excluir")
         self.delete_button.setObjectName("DangerButton")
+        self.delete_button.setMinimumHeight(32)
         self.delete_button.clicked.connect(self.delete_selected)
         btn_row.addWidget(self.delete_button)
 
         self.save_button = QPushButton("Salvar Aplicativo")
         self.save_button.setObjectName("PrimaryButton")
+        self.save_button.setMinimumHeight(32)
         self.save_button.clicked.connect(self.save_app)
         btn_row.addWidget(self.save_button)
-        form_outer.addLayout(btn_row)
+        form_body.addLayout(btn_row)
 
         root.addWidget(form_card)
 

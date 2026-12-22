@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import math
 from html import escape
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QBrush, QColor, QPainter, QPen, QRadialGradient
 from PySide6.QtWidgets import (
     QCheckBox,
     QFrame,
@@ -21,20 +23,103 @@ from PySide6.QtWidgets import (
 
 from panda.core.orchestrator import AssistantState, PipelineResult
 from panda.gui.task_progress import TaskProgressWidget
+from panda.gui.theme import ToggleSwitch, create_bamboo_accent_pixmap
 
 STATE_LABELS_PTBR: dict[str, tuple[str, str]] = {
-    AssistantState.IDLE.value: ("Pronto", "#2ea043"),
-    AssistantState.LISTENING.value: ("Ouvindo...", "#4c8bf5"),
-    AssistantState.TRANSCRIBING.value: ("Transcrevendo...", "#3b82f6"),
-    AssistantState.INTERPRETING.value: ("Interpretando...", "#8b5cf6"),
-    AssistantState.AWAITING_CONFIRMATION.value: ("Aguardando Confirmação", "#d29922"),
-    AssistantState.AWAITING_FOLLOWUP.value: ("Aguardando complemento...", "#2de2d6"),
-    AssistantState.AWAITING_CLARIFICATION.value: ("Aguardando Esclarecimento", "#58a6ff"),
-    AssistantState.EXECUTING.value: ("Executando...", "#f59e0b"),
-    AssistantState.RESPONDING.value: ("Respondendo...", "#10b981"),
-    AssistantState.VISION.value: ("Analisando • Esc cancela", "#36cecf"),
-    AssistantState.RESEARCH.value: ("Pesquisando...", "#4c8bf5"),
+    AssistantState.IDLE.value: ("Pronto", "#70f4b1"),
+    AssistantState.LISTENING.value: ("Ouvindo...", "#70f4b1"),
+    AssistantState.TRANSCRIBING.value: ("Transcrevendo...", "#38bdf8"),
+    AssistantState.INTERPRETING.value: ("Interpretando...", "#a78bfa"),
+    AssistantState.AWAITING_CONFIRMATION.value: ("Aguardando Confirmação", "#fbbf24"),
+    AssistantState.AWAITING_FOLLOWUP.value: ("Aguardando complemento...", "#2dd4bf"),
+    AssistantState.AWAITING_CLARIFICATION.value: ("Aguardando Esclarecimento", "#7dd3fc"),
+    AssistantState.EXECUTING.value: ("Executando...", "#fbbf24"),
+    AssistantState.RESPONDING.value: ("Respondendo...", "#34d399"),
+    AssistantState.VISION.value: ("Analisando • Esc cancela", "#2dd4bf"),
+    AssistantState.RESEARCH.value: ("Pesquisando...", "#70f4b1"),
 }
+
+
+class _WaveformOrbWidget(QWidget):
+    """Orb circular em vidro escuro com onda vertical animada em verde menta."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedSize(80, 80)
+        self._phase = 0.0
+        self._energy = 0.42
+        self._accent = QColor("#70f4b1")
+        self._timer = QTimer(self)
+        self._timer.setInterval(50)
+        self._timer.timeout.connect(self._tick)
+        self._timer.start()
+
+    def set_activity(self, state_key: str, color_hex: str) -> None:
+        self._accent = QColor(color_hex) if QColor(color_hex).isValid() else QColor("#70f4b1")
+        if state_key in {
+            AssistantState.LISTENING.value,
+            AssistantState.RESPONDING.value,
+            AssistantState.AWAITING_FOLLOWUP.value,
+        }:
+            self._energy = 1.0
+        elif state_key in {
+            AssistantState.TRANSCRIBING.value,
+            AssistantState.INTERPRETING.value,
+            AssistantState.EXECUTING.value,
+            AssistantState.RESEARCH.value,
+            AssistantState.VISION.value,
+        }:
+            self._energy = 0.78
+        else:
+            self._energy = 0.42
+        self.update()
+
+    def _tick(self) -> None:
+        step = 0.24 if self._energy > 0.6 else 0.09
+        self._phase = (self._phase + step) % (math.pi * 2.0)
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        w = float(self.width())
+        h = float(self.height())
+        cx, cy = w / 2.0, h / 2.0
+
+        # Halo radial forte
+        glow = QRadialGradient(QPointF(cx, cy), w * 0.52)
+        c_glow = QColor(self._accent)
+        c_glow.setAlpha(110 if self._energy > 0.6 else 72)
+        glow.setColorAt(0.0, c_glow)
+        glow.setColorAt(0.65, QColor(self._accent.red(), self._accent.green(), self._accent.blue(), 18))
+        glow.setColorAt(1.0, QColor(0, 0, 0, 0))
+        painter.fillRect(self.rect(), glow)
+
+        # Círculo interno escuro + borda menta luminosa
+        painter.setBrush(QBrush(QColor(9, 18, 17, 232)))
+        border_c = QColor(self._accent)
+        border_c.setAlpha(215 if self._energy > 0.6 else 155)
+        painter.setPen(QPen(border_c, 1.8))
+        r = w * 0.38
+        painter.drawEllipse(QRectF(cx - r, cy - r, r * 2.0, r * 2.0))
+
+        # 5 barras verticais animadas
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(self._accent))
+        bar_w = 3.6
+        gap = 4.5
+        total_w = 5 * bar_w + 4 * gap
+        start_x = cx - total_w / 2.0
+        for i in range(5):
+            wave = 0.45 + 0.55 * math.sin(self._phase + i * 0.82)
+            base_h = 8.0
+            extra_h = (22.0 if i in (1, 2, 3) else 14.0) * self._energy * wave
+            bh = base_h + extra_h
+            bx = start_x + i * (bar_w + gap)
+            by = cy - bh / 2.0
+            painter.drawRoundedRect(QRectF(bx, by, bar_w, bh), bar_w / 2.0, bar_w / 2.0)
+
+        painter.end()
 
 
 class StatusView(QWidget):
@@ -60,34 +145,73 @@ class StatusView(QWidget):
         root.setContentsMargins(20, 20, 20, 20)
         root.setSpacing(14)
 
-        # Cabeçalho
-        header = QHBoxLayout()
-        title = QLabel("Status do Assistente")
-        title.setObjectName("PageTitle")
-        header.addWidget(title)
-        header.addStretch(1)
+        # Cabeçalho Hero Noir Sanctuary com Orb Waveform animada
+        hero_card = QFrame()
+        hero_card.setObjectName("HeroCard")
+        hero_layout = QHBoxLayout(hero_card)
+        hero_layout.setContentsMargins(20, 16, 20, 16)
+        hero_layout.setSpacing(18)
 
-        self.wake_word_checkbox = QCheckBox('Escuta Contínua ("Panda")')
-        self.wake_word_checkbox.toggled.connect(self.wake_word_toggled.emit)
-        header.addWidget(self.wake_word_checkbox)
+        self.waveform_orb = _WaveformOrbWidget()
+        hero_layout.addWidget(self.waveform_orb)
 
-        self.silent_checkbox = QCheckBox("Modo Silencioso (sem TTS)")
-        self.silent_checkbox.toggled.connect(self.silent_mode_toggled.emit)
-        header.addWidget(self.silent_checkbox)
+        hero_text_col = QVBoxLayout()
+        hero_text_col.setSpacing(6)
 
+        badge_row = QHBoxLayout()
+        badge_row.setSpacing(8)
         self.state_badge = QLabel("Pronto")
         self.state_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.state_badge.setMinimumWidth(170)
-        header.addWidget(self.state_badge)
+        badge_row.addWidget(self.state_badge)
 
         self.focus_badge = QLabel("")
         self.focus_badge.setStyleSheet(
-            "background: #1f3b4d; color: #2de2d6; border-radius: 10px; "
-            "padding: 3px 10px; font-weight: 600;"
+            "background: rgba(112, 244, 177, 0.14); color: #70f4b1; border: 1px solid rgba(112, 244, 177, 0.38); "
+            "border-radius: 10px; padding: 2px 10px; font-size: 11px; font-weight: 600;"
         )
         self.focus_badge.hide()
-        header.addWidget(self.focus_badge)
-        root.addLayout(header)
+        badge_row.addWidget(self.focus_badge)
+        badge_row.addStretch(1)
+        hero_text_col.addLayout(badge_row)
+
+        title = QLabel("Como posso ajudar agora?")
+        title.setObjectName("PageTitle")
+        hero_text_col.addWidget(title)
+
+        toggles_row = QHBoxLayout()
+        toggles_row.setSpacing(18)
+        self.wake_word_checkbox = ToggleSwitch('Escuta contínua ("Panda")')
+        self.wake_word_checkbox.toggled.connect(self.wake_word_toggled.emit)
+        toggles_row.addWidget(self.wake_word_checkbox)
+
+        self.silent_checkbox = ToggleSwitch("Modo silencioso")
+        self.silent_checkbox.toggled.connect(self.silent_mode_toggled.emit)
+        toggles_row.addWidget(self.silent_checkbox)
+        toggles_row.addStretch(1)
+        hero_text_col.addLayout(toggles_row)
+
+        self.hotkey_info_label = QLabel("Atalho global: não registrado")
+        self.hotkey_info_label.setObjectName("MutedLabel")
+        self.hotkey_info_label.setStyleSheet("font-size: 11px; color: #8fa09a; background: transparent;")
+        hero_text_col.addWidget(self.hotkey_info_label)
+        hero_layout.addLayout(hero_text_col, 1)
+
+        hero_actions_col = QVBoxLayout()
+        hero_actions_col.setSpacing(8)
+        self.listen_button = QPushButton("Ouvir agora")
+        self.listen_button.setObjectName("PrimaryButton")
+        self.listen_button.setMinimumWidth(148)
+        self.listen_button.setMinimumHeight(38)
+        self.listen_button.clicked.connect(self.voice_requested.emit)
+        hero_actions_col.addWidget(self.listen_button)
+
+        self.conversation_button = QPushButton("Iniciar conversa")
+        self.conversation_button.setToolTip("Iniciar ou encerrar a conversa (Ctrl+Shift+C)")
+        self.conversation_button.setMinimumWidth(148)
+        self.conversation_button.setMinimumHeight(34)
+        hero_actions_col.addWidget(self.conversation_button)
+        hero_layout.addLayout(hero_actions_col)
+        root.addWidget(hero_card)
 
         # Banner de atalho global / avisos
         self.hotkey_banner = QLabel("")
@@ -96,40 +220,31 @@ class StatusView(QWidget):
         self.hotkey_banner.hide()
         root.addWidget(self.hotkey_banner)
 
-        self.hotkey_info_label = QLabel("Atalho global: não registrado")
-        self.hotkey_info_label.setObjectName("MutedLabel")
-        root.addWidget(self.hotkey_info_label)
-
-        # Controles de entrada (voz + texto)
+        # Controles de entrada de texto e ações rápidas
         input_card = QFrame()
         input_card.setObjectName("CardFrame")
         input_layout = QVBoxLayout(input_card)
-        input_layout.setContentsMargins(14, 14, 14, 14)
+        input_layout.setContentsMargins(16, 12, 16, 12)
         input_layout.setSpacing(10)
 
         cmd_row = QHBoxLayout()
-        self.listen_button = QPushButton("Ouvir Comando")
-        self.listen_button.setObjectName("PrimaryButton")
-        self.listen_button.clicked.connect(self.voice_requested.emit)
-        cmd_row.addWidget(self.listen_button)
-
         self.command_input = QLineEdit()
-        self.command_input.setPlaceholderText("Digite um comando para o Panda (ex.: 'Que horas são?', 'Abrir Spotify')...")
+        self.command_input.setMinimumHeight(36)
+        self.command_input.setPlaceholderText(
+            "Digite um comando para a Panda (ex.: 'Que horas são?', 'Abrir Spotify')..."
+        )
         self.command_input.returnPressed.connect(self._on_send_clicked)
         cmd_row.addWidget(self.command_input, 1)
 
         self.send_button = QPushButton("Enviar")
         self.send_button.setObjectName("PrimaryButton")
+        self.send_button.setMinimumHeight(36)
         self.send_button.clicked.connect(self._on_send_clicked)
         cmd_row.addWidget(self.send_button)
         input_layout.addLayout(cmd_row)
+
         conversation_row = QHBoxLayout()
-        self.conversation_button = QPushButton("Iniciar conversa")
-        self.conversation_button.setToolTip("Iniciar ou encerrar a conversa (Ctrl+Shift+C)")
-        self.interrupt_button = QPushButton("Interromper fala")
-        self.interrupt_button.setEnabled(False)
-        self.conversation_label = QLabel()
-        conversation_row.addWidget(self.conversation_button)
+        conversation_row.setSpacing(8)
         self.vision_button = QPushButton("Visão")
         self.vision_button.setToolTip("Escolha o que mostrar ao Panda. Esc cancela a seleção.")
         menu = QMenu(self.vision_button)
@@ -143,6 +258,7 @@ class StatusView(QWidget):
             )
         self.vision_button.setMenu(menu)
         conversation_row.addWidget(self.vision_button)
+
         self.procedures_button = QPushButton("Procedimentos")
         procedures = QMenu(self.procedures_button)
         procedures.addAction("Iniciar demonstração…").triggered.connect(self._new_demo)
@@ -155,7 +271,13 @@ class StatusView(QWidget):
             lambda: self.text_submitted.emit("listar procedimentos"))
         self.procedures_button.setMenu(procedures)
         conversation_row.addWidget(self.procedures_button)
+
+        self.interrupt_button = QPushButton("Interromper fala")
+        self.interrupt_button.setEnabled(False)
         conversation_row.addWidget(self.interrupt_button)
+
+        self.conversation_label = QLabel()
+        self.conversation_label.setObjectName("MutedLabel")
         conversation_row.addWidget(self.conversation_label, 1)
         input_layout.addLayout(conversation_row)
 
@@ -250,9 +372,19 @@ class StatusView(QWidget):
         self.transcript_label.setStyleSheet("font-size: 14px; font-weight: 500; background: transparent;")
         output_layout.addWidget(self.transcript_label)
 
-        response_caption = QLabel("Resposta do Panda")
-        response_caption.setObjectName("MutedLabel")
-        output_layout.addWidget(response_caption)
+        resp_header = QHBoxLayout()
+        resp_header.setSpacing(6)
+        bamboo_resp = QLabel()
+        bamboo_resp.setPixmap(create_bamboo_accent_pixmap(14))
+        bamboo_resp.setFixedSize(14, 14)
+        resp_header.addWidget(bamboo_resp)
+        response_caption = QLabel("RESPOSTA DA PANDA")
+        response_caption.setStyleSheet(
+            "font-size: 11px; font-weight: 700; letter-spacing: 0.8px; color: #70f4b1; background: transparent;"
+        )
+        resp_header.addWidget(response_caption)
+        resp_header.addStretch(1)
+        output_layout.addLayout(resp_header)
 
         self.response_display = QTextBrowser()
         self.response_display.setOpenExternalLinks(True)
@@ -315,10 +447,15 @@ class StatusView(QWidget):
         self.interrupt_button.setEnabled(key == AssistantState.RESPONDING.value)
         label, color = STATE_LABELS_PTBR.get(key, (key, "#6e7681"))
         self.state_badge.setText(label)
+        qc = QColor(color)
         self.state_badge.setStyleSheet(
-            f"background-color: {color}; color: #ffffff; border-radius: 12px; "
-            "padding: 5px 12px; font-weight: 600;"
+            f"background-color: rgba({qc.red()}, {qc.green()}, {qc.blue()}, 0.16); "
+            f"color: {color}; "
+            f"border: 1px solid rgba({qc.red()}, {qc.green()}, {qc.blue()}, 0.45); "
+            "border-radius: 11px; padding: 3px 12px; font-size: 11px; font-weight: 700;"
         )
+        if hasattr(self, "waveform_orb"):
+            self.waveform_orb.set_activity(key, color)
 
     def set_busy(self, busy: bool) -> None:
         self._busy = bool(busy)

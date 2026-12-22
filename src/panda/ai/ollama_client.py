@@ -11,6 +11,9 @@ from typing import Any
 import httpx
 from pydantic import ValidationError
 
+from panda.ai.reasoning import ReasoningDecision, decide
+from panda.ai.reasoning_runtime import current_turn, measure
+from panda.registry.schema import ActionValidationError
 from panda.ai.base import (
     AIInterpretation,
     ClarificationRequired,
@@ -132,7 +135,12 @@ class OllamaInterpreter(CommandInterpreter):
         return model
 
     def thinking_for(self, task: str) -> bool:
-        return self.thinking.get(task, False)
+        return self.decision(task).think
+
+    def decision(self, task: str, text: str = "") -> ReasoningDecision:
+        turn = current_turn.get()
+        request = turn.request if turn and turn.request else text
+        return decide(request, task, self.thinking.get(task, "auto"))
 
     def _serialized_keep_alive(self) -> int | str:
         raw = str(self.keep_alive or "30s").strip()
@@ -147,12 +155,24 @@ class OllamaInterpreter(CommandInterpreter):
             opts["num_gpu"] = self.num_gpu
         return opts
 
-    def _post_chat(self, url: Any, payload: dict[str, Any], *, use_timeout: bool = True) -> httpx.Response:
+    def _post_chat(self, url: Any, payload: dict[str, Any], *, task: str, reason: str, use_timeout: bool = True) -> httpx.Response:
         client = self._get_client()
         kwargs: dict[str, Any] = {"json": payload, "follow_redirects": False}
         if use_timeout and self._owns_client:
             kwargs["timeout"] = self.timeout_s
-        response = client.post(url, **kwargs)
+
+        def post():
+            with measure(task, kwargs["json"], reason) as counts:
+                response = client.post(url, **kwargs)
+                try:
+                    data = response.json()
+                except ValueError:
+                    data = None
+                if isinstance(data, dict):
+                    counts.update(data)
+                return response
+
+        response = post()
         if (response.status_code == 400 and "num_gpu" in payload.get("options", {})
                 and re.search(r"num_gpu", response.text, re.I)
                 and re.search(r"unsupported|not supported|unknown|unrecognized", response.text, re.I)):
@@ -166,7 +186,12 @@ class OllamaInterpreter(CommandInterpreter):
             retry_opts.pop("num_gpu", None)
             retry_payload["options"] = retry_opts
             kwargs["json"] = retry_payload
-            response = client.post(url, **kwargs)
+            response = post()
+        if (response.status_code == 400 and payload.get("think")
+                and re.search(r"does not support thinking|thinking is not supported", response.text, re.I)):
+            kwargs["json"] = {**kwargs["json"], "think": False}
+            reason = "modelo sem suporte a raciocínio"
+            response = post()
         return response
 
     @staticmethod
@@ -227,16 +252,17 @@ class OllamaInterpreter(CommandInterpreter):
     def plan_ui(self, prompt: str) -> str:
         if not self.is_local():
             raise PermissionError("Planejamento visual requer Ollama local.")
+        decision = self.decision("plan")
         payload = {
             "model": self.model_for("plan"),
             "format": "json",
             "stream": False,
-            "think": self.thinking_for("plan"),
+            "think": decision.think,
             "keep_alive": self._serialized_keep_alive(),
             "messages": [{"role": "user", "content": prompt}],
-            "options": self._build_options({"temperature": 0, "num_predict": 900}),
+            "options": self._build_options({"temperature": 0, "num_predict": 3000 if decision.think else 900}),
         }
-        response = self._post_chat(f"{self.base_url}/api/chat", payload)
+        response = self._post_chat(f"{self.base_url}/api/chat", payload, task="plan", reason=decision.reason)
         response.raise_for_status()
         return response.json()["message"]["content"]
 
@@ -254,7 +280,7 @@ class OllamaInterpreter(CommandInterpreter):
                 "keep_alive": self._serialized_keep_alive(),
                 "options": self._build_options({"temperature": 0, "num_predict": 256}),
             }
-            response = self._post_chat(url, payload)
+            response = self._post_chat(url, payload, task="chat", reason="resumo de inspeção")
             response.raise_for_status()
             data = response.json()
             if not isinstance(data, dict) or data.get("error") or data.get("done_reason") == "length":
@@ -278,6 +304,9 @@ class OllamaInterpreter(CommandInterpreter):
         ctx: InterpretationContext,
         tools: list[dict[str, Any]],
     ) -> AIInterpretation:
+        turn = current_turn.get()
+        decision = self.decision("chat", ctx.user_text)
+        correction = False
         for attempt in range(2):
             messages = build_chat_messages(ctx)
             # Approximate prompt budget. Keep the request, observations and tool schemas intact.
@@ -289,32 +318,66 @@ class OllamaInterpreter(CommandInterpreter):
             if sum(len(m["content"]) for m in messages) > budget and ctx.memories:
                 ctx = ctx.model_copy(update={"memories": [], "recent_turns": []})
                 messages = build_chat_messages(ctx)
-            if attempt:
+            if correction:
                 messages[0]["content"] += (
                     "\nO pedido atual requer uma nova chamada de ferramenta, mesmo se repetido. "
                     "Se faltar um argumento obrigatório, use a resposta estruturada de esclarecimento."
                 )
-            result = self._interpret_once(messages, tools)
+            if turn and turn.cancelled():
+                return InterpretationError(code="cancelled", message="Pedido cancelado.")
+            if attempt:
+                messages[0]["content"] += " Responda no formato solicitado, respeitando os parâmetros das ferramentas."
+            result = self._interpret_once(messages, tools, decision)
+            if turn and isinstance(result, ExecuteActions):
+                shown = {t["function"]["name"] for t in tools}
+                try:
+                    for call in result.calls:
+                        if call.name in shown:
+                            turn.validate(call.name, call.arguments)
+                except ActionValidationError:
+                    if attempt or turn.retried:
+                        return result  # Normal validation will reject it.
+                    result = InterpretationError(code="invalid_tool_calls",
+                                                 message="Parâmetros da ação inválidos.")
             missing_music_call = (
                 not ctx.tool_observations
                 and any(t["function"]["name"] == "play_music" for t in tools)
                 and re.fullmatch(r"(?:panda[, ]+)?(?:toca|toque|tocar) [^?!;]+[.!]?", ctx.user_text.strip(), re.I)
             )
             if isinstance(result, DirectReply) and (ACTION_LABEL.search(result.message) or missing_music_call):
-                if attempt or not tools:
+                if attempt or not tools or (turn and turn.retried):
                     return InterpretationError(code="invalid_action_text",
                                                message="Não executei essa ação. Pode repetir o pedido?")
             elif isinstance(result, InterpretationError) and result.code == "context_length":
-                if attempt or not (ctx.recent_turns or ctx.memories):
+                if attempt or (turn and turn.retried) or not (ctx.recent_turns or ctx.memories):
+                    return result
+                if turn:
+                    turn.retried = True
+                ctx = ctx.model_copy(update={"recent_turns": [], "memories": []})
+                continue
+            elif isinstance(result, InterpretationError) and result.code in {
+                "invalid_structured_json", "invalid_structured_payload", "empty_response",
+                "empty_tool_calls", "invalid_tool_calls", "unrecognized_structured_json",
+                "invalid_clarification_payload", "incomplete_response", "missing_message",
+            }:
+                if attempt or (turn and turn.retried):
                     return result
             else:
                 return result
-            ctx = ctx.model_copy(update={"recent_turns": [], "memories": []})
+            if turn:
+                turn.retried = True
+            escalate = not decision.manual and self.thinking.get("chat", "auto") == "auto"
+            decision = ReasoningDecision(decision.think or escalate, decision.score,
+                                         "nova tentativa após resposta inválida", decision.manual)
+            correction = isinstance(result, DirectReply)
+            if correction:
+                ctx = ctx.model_copy(update={"recent_turns": []})
+        return result
 
-    def _interpret_once(self, messages, tools) -> AIInterpretation:
+    def _interpret_once(self, messages, tools, decision) -> AIInterpretation:
         payload: dict[str, Any] = {
-            "model": self.model,
-            "think": self.thinking_for("chat"),
+            "model": self.model_for("complex_chat") if decision.think and decision.score >= 5 else self.model,
+            "think": decision.think,
             "messages": messages,
             "tools": tools,
             "stream": False,
@@ -324,7 +387,7 @@ class OllamaInterpreter(CommandInterpreter):
         url = f"{self.base_url}/api/chat"
 
         try:
-            response = self._post_chat(url, payload, use_timeout=self._owns_client)
+            response = self._post_chat(url, payload, task="chat", reason=decision.reason, use_timeout=self._owns_client)
         except httpx.TimeoutException as exc:
             return InterpretationError(
                 code="ollama_timeout",
@@ -380,6 +443,9 @@ class OllamaInterpreter(CommandInterpreter):
                 raw_output=response.text,
             )
 
+        if data.get("done_reason") == "length":
+            return InterpretationError(code="incomplete_response",
+                                       message="A resposta foi interrompida pelo limite de tokens.")
         message = data.get("message")
         if not isinstance(message, dict):
             return InterpretationError(

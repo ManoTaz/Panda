@@ -185,11 +185,18 @@ def _migration_v4(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_v5(conn: sqlite3.Connection) -> None:
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(command_history)")}
+    if "reasoning_json" not in columns:
+        conn.execute("ALTER TABLE command_history ADD COLUMN reasoning_json TEXT NOT NULL DEFAULT '[]'")
+
+
 MIGRATIONS: list[tuple[int, Callable[[sqlite3.Connection], None]]] = [
     (1, _migration_v1),
     (2, _migration_v2),
     (3, _migration_v3),
     (4, _migration_v4),
+    (5, _migration_v5),
 ]
 
 

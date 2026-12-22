@@ -7,6 +7,7 @@ import json
 import httpx
 from PIL import Image
 
+from panda.ai.reasoning_runtime import measure
 from panda.ai.ollama_client import OllamaInterpreter
 from panda.ai.personality import style
 
@@ -73,12 +74,19 @@ def analyze(interpreter: OllamaInterpreter, question: str, images: list[Image.Im
                     raise RuntimeError("Escolha um modelo local com suporte a imagens.")
                 side = 1600 if len(images) == 1 else 1280
                 user["images"] = [_encode(image, side) for image in images]
-            result = _post(client, str(url.join("/api/chat")), {
-                "model": model, "stream": False, "think": interpreter.thinking_for(task),
+            decision = interpreter.decision(task, question)
+            think = decision.think and "thinking" in caps
+            reason = decision.reason if think == decision.think else "modelo sem suporte a raciocínio"
+            limit = 1600 if schema else (768 if research else 384)
+            payload = {
+                "model": model, "stream": False, "think": think,
                 "messages": [{"role": "system", "content": (style(profile) + "\n" if profile else "") + _SYSTEM}, user],
                 **({"format": schema} if schema else {}),
-                "options": {**interpreter._build_options(), "temperature": 0, "num_predict": 1600 if schema else (768 if research else 384)},
-            })
+                "options": {**interpreter._build_options(), "temperature": 0, "num_predict": limit + (2048 if think else 0)},
+            }
+            with measure(task, payload, reason) as counts:
+                result = _post(client, str(url.join("/api/chat")), payload)
+                counts.update(result)
     except httpx.TimeoutException:
         raise RuntimeError("O Ollama local demorou demais para responder.") from None
     except (httpx.HTTPError, httpx.InvalidURL, ValueError, OSError, TypeError):

@@ -312,7 +312,7 @@ def test_sites_routines_and_history_views(
     assert hist_view.table.rowCount() == 2
 
     hist_view.search_input.setText("horas")
-    qapp.processEvents()
+    _pump_until(qapp, lambda: hist_view.table.rowCount() == 1, timeout_s=1.0)
     assert hist_view.table.rowCount() == 1
 
     hist_view.search_input.clear()
@@ -321,6 +321,24 @@ def test_sites_routines_and_history_views(
     qapp.processEvents()
     assert hist_view.table.rowCount() == 1
     hist_view.close()
+
+
+def test_history_displays_reasoning_attempts(qapp, history_repo):
+    metric = dict(model="gemma4:e4b", task="chat", reason="simples", think=False,
+                  input_tokens=180, output_tokens=0, elapsed_ms=233)
+    history_repo.record(CommandHistoryEntry(raw_input="Teste", reasoning_metrics=[
+        metric, dict(metric, reason="repetição", think=True, output_tokens=32),
+    ]))
+    view = HistoryView(history_repo)
+    try:
+        view.table.selectRow(0)
+        qapp.processEvents()
+        detail = view.detail_text.toPlainText()
+        for expected in ("Chamada 1/2", "Chamada 2/2", "gemma4:e4b", "Rápido", "Estendido",
+                         "repetição", "180/0", "180/32", "233 ms"):
+            assert expected in detail
+    finally:
+        view.close()
 
 
 def test_settings_and_preferences_views_persist_and_reload_orchestrator(

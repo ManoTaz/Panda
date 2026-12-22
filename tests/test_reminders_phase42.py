@@ -30,7 +30,7 @@ def _make_service(tmp_path: Path) -> tuple[DatabaseManager, RemindersRepo, Remin
 def test_migration_v4_crud_and_snooze(tmp_path: Path):
     db, repo, svc = _make_service(tmp_path)
     try:
-        assert db.applied_migrations() == [1, 2, 3, 4]
+        assert db.applied_migrations() == [1, 2, 3, 4, 5]
         now = datetime(2026, 12, 21, 14, 0, tzinfo=timezone.utc)
         entry = svc.set_timer(0.5, label="Chá", now=now)
         assert entry.id is not None
