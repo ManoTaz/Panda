@@ -6,6 +6,8 @@ seguro para lembretes vencidos após suspensão ou reinicialização do PC.
 
 from __future__ import annotations
 
+import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Literal
@@ -14,6 +16,86 @@ from panda.storage.models import ReminderEntry
 from panda.storage.repositories import RemindersRepo
 
 OVERDUE_GRACE_SECONDS = 120.0
+
+_PT_NUMBERS: dict[str, float] = {
+    "um": 1, "uma": 1, "dois": 2, "duas": 2, "tres": 3, "quatro": 4, "cinco": 5,
+    "seis": 6, "sete": 7, "oito": 8, "nove": 9, "dez": 10, "onze": 11, "doze": 12,
+    "treze": 13, "catorze": 14, "quatorze": 14, "quinze": 15, "dezesseis": 16,
+    "dezessete": 17, "dezoito": 18, "dezenove": 19, "vinte": 20, "trinta": 30,
+    "quarenta": 40, "cinquenta": 50, "sessenta": 60, "noventa": 90,
+}
+
+_TIMER_PREFIX_RE = re.compile(r"^(?:(?:ei|ok) )?panda[ ,]+(?:por favor[ ,]+)?", re.I)
+_TIMER_CMD_RE = re.compile(
+    r"^(?:(?:pode |poderia )?(?:inici[ae]r?|comec[ae]r?|coloc[ae]r?|coloqu[ae]|"
+    r"marc[ae]r?|marqu[ae]|defin[ae]r?|cri[ae]r?|bot[ae]r?|poe|p[oõ]e|ativ[ae]r?)\s+)?"
+    r"(?:um\s+)?(?:timer|temporizador|cron[oô]metro)\s+"
+    r"(?:de|por|para)?\s*"
+    r"(\d+(?:[.,]\d+)?|meia|um|uma|dois|duas|tr[eê]s|quatro|cinco|seis|sete|oito|nove|dez|"
+    r"onze|doze|treze|catorze|quatorze|quinze|dezesseis|dezessete|dezoito|dezenove|"
+    r"vinte|trinta|quarenta|cinquenta|sessenta|noventa)\s*"
+    r"(segundos?|seg|s|minutos?|min|m|horas?|h)?"
+    r"(?:\s+e\s+(mei[oa]))?"
+    r"(?:\s+(?:para|pra|de)\s+(?:o |a )?([a-z0-9à-ÿ ]{2,40}))?$",
+    re.I,
+)
+_TIMER_COMPOUND_RE = re.compile(r"\b(?:e\s+(?:abr|fech|pesquis|busqu|toc|paus|aument|diminu)|como funciona|o que e)\b", re.I)
+
+
+_CANCEL_TIMER_RE = re.compile(
+    r"^(?:pode |poderia )?(?:cancel[ae]r?|encerr[ae]r?|par[ae]r?|apag[ae]r?|remov[ae]r?|delet[ae]r?|desativ[ae]r?|limp[ae]r?)\s+"
+    r"(?:o\s+|os\s+|a\s+|as\s+|meu\s+|meus\s+|esse\s+|esses\s+|todos?\s+os\s+)?"
+    r"(?:timer|timers|temporizador|temporizadores|cron[oô]metro|cron[oô]metros)$",
+    re.I,
+)
+
+
+def parse_cancel_timer_command(text: str) -> bool:
+    """Detecta pedidos diretos para cancelar/encerrar timers ativos."""
+    raw = _TIMER_PREFIX_RE.sub("", " ".join((text or "").split())).strip(" ?!.,;")
+    if not raw or len(raw) > 80:
+        return False
+    raw = re.sub(r",?\s*por favor$", "", raw, flags=re.I).strip()
+    folded = "".join(
+        ch for ch in unicodedata.normalize("NFD", raw.casefold()) if not unicodedata.combining(ch)
+    )
+    return bool(_CANCEL_TIMER_RE.fullmatch(folded))
+
+
+def parse_timer_command(text: str) -> tuple[float, str] | None:
+    """Parse unambiguous pt-BR timer requests into `(duration_minutes, label)`."""
+    raw = _TIMER_PREFIX_RE.sub("", " ".join((text or "").split())).strip(" ?!.,;")
+    if not raw or len(raw) > 120:
+        return None
+    raw = re.sub(r",?\s*por favor$", "", raw, flags=re.I).strip()
+    folded = "".join(
+        ch for ch in unicodedata.normalize("NFD", raw.casefold()) if not unicodedata.combining(ch)
+    )
+    if _TIMER_COMPOUND_RE.search(folded):
+        return None
+    # Require either a verb+timer or clear "timer de X" pattern.
+    match = _TIMER_CMD_RE.fullmatch(folded)
+    if not match:
+        return None
+    amount_raw, unit_raw, half_raw, label_raw = match.groups()
+    if amount_raw == "meia":
+        amount = 0.5
+        unit = unit_raw or "hora"
+    else:
+        unit = unit_raw or "minuto"
+        amount = float(_PT_NUMBERS.get(amount_raw, amount_raw.replace(",", ".")))
+    if half_raw:
+        amount += 0.5
+    if unit.startswith(("seg", "s")) and unit != "sessenta":
+        minutes = amount / 60.0
+    elif unit.startswith(("hor", "h")):
+        minutes = amount * 60.0
+    else:
+        minutes = amount
+    if minutes <= 0 or minutes > 1440:
+        return None
+    label = (label_raw or "").strip().capitalize() or "Temporizador"
+    return minutes, label
 
 
 def _ensure_utc(dt: datetime | None) -> datetime:
@@ -108,6 +190,35 @@ class RemindersService:
                 f"{names}{extra}."
             )
         return StartupOverdueResult(due_now=due_now, missed=missed, summary_message=summary)
+
+    def cancel_pending_timers(self) -> int:
+        """Cancela todos os temporizadores pendentes (`kind == 'timer'`) e retorna quantos foram cancelados."""
+        cancelled = 0
+        for entry in self._repo.list_pending():
+            if entry.kind == "timer" and entry.id is not None:
+                if self._repo.cancel(entry.id):
+                    cancelled += 1
+        return cancelled
+
+    def next_timer_remaining(self, now: datetime | None = None) -> tuple[str, int] | None:
+        """Retorna `(título, segundos_restantes)` do temporizador pendente mais próximo."""
+        ref = _ensure_utc(now)
+        best: tuple[float, str] | None = None
+        for entry in self._repo.list_pending():
+            if entry.kind != "timer":
+                continue
+            try:
+                trig = _parse_iso_utc(entry.trigger_at)
+            except ValueError:
+                continue
+            rem_s = (trig - ref).total_seconds()
+            if rem_s < 0:
+                rem_s = 0.0
+            if best is None or rem_s < best[0]:
+                best = (rem_s, entry.title)
+        if best is None:
+            return None
+        return best[1], int(best[0])
 
     def poll_due(self, now: datetime | None = None) -> list[ReminderEntry]:
         """Retorna e marca como `fired` todos os itens pendentes cujo horário já chegou."""

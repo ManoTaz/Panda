@@ -442,6 +442,13 @@ class StatusView(QWidget):
         self.focus_badge.setText(f"Modo Foco: {remaining_minutes} min")
         self.focus_badge.show()
 
+    def append_system_message(self, message: str) -> None:
+        """Exibe avisos do sistema (como lembretes do Modo Foco) na aba Status."""
+        text = str(message or "").strip()
+        if not text:
+            return
+        self.response_display.setPlainText(text)
+
     def set_state(self, state: AssistantState | str) -> None:
         key = state.value if isinstance(state, AssistantState) else str(state)
         self.interrupt_button.setEnabled(key == AssistantState.RESPONDING.value)

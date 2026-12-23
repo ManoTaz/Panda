@@ -670,6 +670,27 @@ class PandaOrchestrator:
         except Exception:
             memories_summary = []
 
+        runtime_parts: list[str] = []
+        deps = getattr(self, "action_deps", None)
+        focus_svc = getattr(deps, "focus_service", None) if deps is not None else None
+        if focus_svc is not None and focus_svc.is_active and focus_svc.active_session is not None:
+            runtime_parts.append(
+                f"- Modo Foco: ATIVO (faltam {focus_svc.remaining_minutes()} min, "
+                f"objetivo: '{focus_svc.active_session.goal}')."
+            )
+        else:
+            runtime_parts.append("- Modo Foco: INATIVO.")
+        rem_svc = getattr(deps, "reminders_service", None) if deps is not None else None
+        if rem_svc is not None and hasattr(rem_svc, "next_timer_remaining"):
+            try:
+                nxt = rem_svc.next_timer_remaining()
+                if nxt is not None:
+                    runtime_parts.append(f"- Timer ativo: '{nxt[0]}' ({nxt[1]} s restantes).")
+                else:
+                    runtime_parts.append("- Timers ativos: nenhum.")
+            except Exception:
+                pass
+
         use_context = not getattr(self._turn, "question", False) or self.config.followup_context
         local = isinstance(self.interpreter, OllamaInterpreter) and self.interpreter.is_local()
         return InterpretationContext(
@@ -685,6 +706,7 @@ class PandaOrchestrator:
             memories=memories_summary if local and not getattr(self._turn, "private", False) else [],
             recent_entities=self.context_window.get_entities() if use_context else {},
             clarification_history=list(clarification_history or []),
+            runtime_status="\n".join(runtime_parts),
         )
 
     @_session_turn
@@ -1237,6 +1259,76 @@ class PandaOrchestrator:
         browser_query = None
         pending_topic = self._pending_clarification
         routed = voice_request(cleaned) if source == "voice" else cleaned
+        if not pending_topic:
+            from panda.services.focus_mode import parse_start_focus_command, parse_stop_focus_command
+            from panda.services.reminders import parse_cancel_timer_command, parse_timer_command
+
+            if parse_cancel_timer_command(routed):
+                deps = getattr(self, "action_deps", None)
+                if deps is not None and deps.db is not None:
+                    from panda.services.reminders import RemindersService
+                    from panda.storage.repositories import RemindersRepo
+
+                    rem_svc = getattr(deps, "reminders_service", None)
+                    if rem_svc is None:
+                        rem_svc = RemindersService(RemindersRepo(deps.db))
+                        deps.reminders_service = rem_svc
+                    count = rem_svc.cancel_pending_timers()
+                    if count == 0:
+                        return self._research_reply("Não há nenhum temporizador ativo no momento.", speak, transcript=transcript)
+                    label = "temporizador cancelado" if count == 1 else f"{count} temporizadores cancelados"
+                    return self._research_reply(f"Pronto, {label}.", speak, transcript=transcript, status="success")
+
+            if parse_stop_focus_command(routed):
+                deps = getattr(self, "action_deps", None)
+                focus_svc = getattr(deps, "focus_service", None) if deps is not None else None
+                if focus_svc is not None and focus_svc.is_active:
+                    rec = focus_svc.stop_session(completed=False)
+                    focused_min = round((rec.focused_seconds if rec else 0.0) / 60.0, 1)
+                    msg = f"Modo Foco encerrado. Você ficou focado por {focused_min} minuto(s)."
+                    return self._research_reply(msg, speak, transcript=transcript, status="success")
+                return self._research_reply("Não há nenhuma sessão de foco ativa no momento.", speak, transcript=transcript)
+
+            start_focus = parse_start_focus_command(routed)
+            if start_focus is not None:
+                goal, duration_min = start_focus
+                deps = getattr(self, "action_deps", None)
+                if deps is not None:
+                    from panda.services.focus_mode import FocusModeService
+                    from panda.storage.repositories import FocusRepo
+
+                    focus_svc = getattr(deps, "focus_service", None)
+                    if focus_svc is None:
+                        repo = FocusRepo(deps.db) if deps.db is not None else None
+                        focus_svc = FocusModeService(focus_repo=repo, config=deps.config)
+                        deps.focus_service = focus_svc
+                    session = focus_svc.start_session(goal, duration_minutes=duration_min)
+                    msg = (
+                        f"Modo Foco ativado para '{session.goal}' por {session.planned_minutes} minutos. "
+                        "Vou te avisar se você se distrair!"
+                    )
+                    return self._research_reply(msg, speak, transcript=transcript, status="success")
+
+            timer_req = parse_timer_command(routed)
+            if timer_req is not None:
+                duration_min, label = timer_req
+                deps = getattr(self, "action_deps", None)
+                if deps is not None and deps.db is not None:
+                    from panda.services.reminders import RemindersService
+                    from panda.storage.repositories import RemindersRepo
+
+                    rem_svc = getattr(deps, "reminders_service", None)
+                    if rem_svc is None:
+                        rem_svc = RemindersService(RemindersRepo(deps.db))
+                        deps.reminders_service = rem_svc
+                    rem_svc.set_timer(duration_min, label=label)
+                    pretty_min = (
+                        f"{int(round(duration_min * 60))} segundo(s)"
+                        if duration_min < 1.0
+                        else f"{int(duration_min) if float(duration_min).is_integer() else round(duration_min, 1)} minuto(s)"
+                    )
+                    msg = f"Temporizador '{label}' marcado para daqui a {pretty_min}."
+                    return self._research_reply(msg, speak, transcript=transcript, status="success")
         search = research.parse_query(routed)
         if not pending_topic and self.config.followup_context and (
             self.research_memory.items

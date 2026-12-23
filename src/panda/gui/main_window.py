@@ -246,6 +246,7 @@ class MainWindow(QMainWindow):
         self.status_view.emergency_stop_requested.connect(self._emergency_stop)
         if self.floating_avatar is not None:
             self.floating_avatar.emergency_stop_requested.connect(self._emergency_stop)
+            self.floating_avatar.stop_focus_requested.connect(self._on_stop_focus_from_avatar)
             self.floating_avatar.free_vram_requested.connect(self._on_free_vram)
         if self.tray_icon is not None and hasattr(self.tray_icon, "free_vram_requested"):
             self.tray_icon.free_vram_requested.connect(self._on_free_vram)
@@ -264,6 +265,10 @@ class MainWindow(QMainWindow):
         self._reminders_timer.timeout.connect(self._poll_reminders)
         QTimer.singleShot(0, self._check_overdue_reminders_startup)
         self._reminders_timer.start()
+        self._countdown_timer = QTimer(self)
+        self._countdown_timer.setInterval(1000)
+        self._countdown_timer.timeout.connect(self._refresh_countdown_badge)
+        self._countdown_timer.start()
         tts_eng = getattr(self.orchestrator, "tts_engine", None)
         if tts_eng is not None and callable(getattr(tts_eng, "warm_up_async", None)):
             tts_eng.warm_up_async()
@@ -369,13 +374,69 @@ class MainWindow(QMainWindow):
         qbuf.close()
         return Image.open(io.BytesIO(data)).convert("RGB")
 
+    def _on_stop_focus_from_avatar(self) -> None:
+        svc = self._focus_service()
+        if svc is None or not svc.is_active:
+            self._set_focus_badges(None)
+            self._refresh_countdown_badge()
+            return
+        rec = svc.stop_session(completed=False)
+        self._set_focus_badges(None)
+        self._focus_timer.stop()
+        self._refresh_countdown_badge()
+        focused_min = round((rec.focused_seconds if rec else 0.0) / 60.0, 1)
+        msg = f"Modo Foco encerrado. Você ficou focado por {focused_min} minuto(s)."
+        self.status_view.append_system_message(msg)
+        if self.floating_avatar is not None:
+            self.floating_avatar.show_bubble(msg, title="Panda — Modo Foco", timeout_ms=7000)
+        self._speak_focus_message(msg)
+
+    def _set_focus_badges(self, remaining_minutes: int | None) -> None:
+        self.status_view.set_focus_badge(remaining_minutes)
+        if self.floating_avatar is not None and hasattr(self.floating_avatar, "set_focus_badge"):
+            self.floating_avatar.set_focus_badge(remaining_minutes)
+
+    def _refresh_countdown_badge(self) -> None:
+        if self.floating_avatar is None or not hasattr(self.floating_avatar, "set_countdowns"):
+            return
+        focus_s: int | None = None
+        svc = self._focus_service()
+        if svc is not None and svc.is_active:
+            focus_s = svc.remaining_seconds() if hasattr(svc, "remaining_seconds") else svc.remaining_minutes() * 60
+        timer_s: int | None = None
+        rem_svc = self._reminders_service()
+        if rem_svc is not None and hasattr(rem_svc, "next_timer_remaining"):
+            try:
+                nxt = rem_svc.next_timer_remaining()
+                if nxt is not None:
+                    timer_s = nxt[1]
+            except Exception:
+                timer_s = None
+        self.floating_avatar.set_countdowns(focus_s, timer_s)
+
+    def _speak_focus_message(self, message: str) -> None:
+        if not message or getattr(self.orchestrator, "silent_mode", False):
+            return
+        tts = getattr(self.orchestrator, "tts_engine", None)
+        if tts is None or not callable(getattr(tts, "speak", None)):
+            return
+        import threading
+
+        def _speak_bg() -> None:
+            try:
+                tts.speak(message)
+            except Exception:
+                pass
+
+        threading.Thread(target=_speak_bg, daemon=True).start()
+
     def _poll_focus_mode(self) -> None:
         svc = self._focus_service()
         if svc is None or not svc.is_active:
-            self.status_view.set_focus_badge(None)
+            self._set_focus_badges(None)
             self._focus_timer.stop()
             return
-        self.status_view.set_focus_badge(svc.remaining_minutes())
+        self._set_focus_badges(svc.remaining_minutes())
         try:
             from panda.services.ui_automation import _get_foreground_window_info
 
@@ -416,19 +477,20 @@ class MainWindow(QMainWindow):
         if msg:
             self.status_view.append_system_message(msg)
             if self.floating_avatar is not None:
-                self.floating_avatar.bubble.show_message(msg)
+                self.floating_avatar.show_bubble(msg, title="Panda — Modo Foco", timeout_ms=8000)
+            self._speak_focus_message(msg)
         if res.session_completed:
-            self.status_view.set_focus_badge(None)
+            self._set_focus_badges(None)
             self._focus_timer.stop()
 
     def _refresh_progress(self):
         svc = self._focus_service()
         if svc is not None and svc.is_active:
-            self.status_view.set_focus_badge(svc.remaining_minutes())
+            self._set_focus_badges(svc.remaining_minutes())
             if not self._focus_timer.isActive():
                 self._focus_timer.start()
         elif self._focus_timer.isActive():
-            self.status_view.set_focus_badge(None)
+            self._set_focus_badges(None)
             self._focus_timer.stop()
         plan = self.orchestrator.task_runner.active_task
         demo = self.orchestrator.ui_workflow.demo
@@ -1257,6 +1319,7 @@ class MainWindow(QMainWindow):
             return
         self.status_view.apply_result(result)
         self.history_view.refresh()
+        self._refresh_countdown_badge()
         if self.floating_avatar is not None:
             self.floating_avatar.apply_result(result)
 

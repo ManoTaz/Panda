@@ -320,6 +320,17 @@ class PreferencesView(QWidget):
             "Quando ativo, envia WM_CLOSE (pedido gentil de fechamento) após o aviso de distração."
         )
         _add_kv_row(avatar_body, "Fechar distração (WM_CLOSE)", self.focus_auto_close_checkbox)
+
+        focus_apps_lbl = QLabel("Apps permitidos no Modo Foco")
+        focus_apps_lbl.setStyleSheet("color: #9aa8a3; font-size: 11px; background: transparent; margin-top: 4px;")
+        avatar_body.addWidget(focus_apps_lbl)
+        self.focus_allowed_apps_input = QLineEdit()
+        self.focus_allowed_apps_input.setPlaceholderText("code.exe, ruby.exe, notepad.exe, obsidian.exe")
+        self.focus_allowed_apps_input.setToolTip(
+            "Executáveis permitidos por padrão (separados por vírgula). Navegadores sempre passam pelo filtro de aba/título/visão."
+        )
+        _ensure_input_height(self.focus_allowed_apps_input)
+        avatar_body.addWidget(self.focus_allowed_apps_input)
         avatar_body.addStretch(1)
 
         grid.addWidget(avatar_card, 1, 1)
@@ -624,6 +635,14 @@ class PreferencesView(QWidget):
             self.focus_auto_close_checkbox.setChecked(
                 bool(getattr(cfg, "focus_auto_close_enabled", False))
             )
+            allowed_apps = list(
+                getattr(
+                    cfg,
+                    "focus_allowed_apps",
+                    ["code.exe", "ruby.exe", "notepad.exe", "obsidian.exe"],
+                )
+            )
+            self.focus_allowed_apps_input.setText(", ".join(str(a) for a in allowed_apps if str(a).strip()))
             self.avatar_floating_checkbox.setChecked(
                 bool(getattr(cfg, "avatar_floating_enabled", True))
             )
@@ -741,6 +760,11 @@ class PreferencesView(QWidget):
                 or "Ctrl+Alt+Escape",
                 "focus_visual_check_enabled": self.focus_visual_check_checkbox.isChecked(),
                 "focus_auto_close_enabled": self.focus_auto_close_checkbox.isChecked(),
+                "focus_allowed_apps": [
+                    item.strip()
+                    for item in self.focus_allowed_apps_input.text().split(",")
+                    if item.strip()
+                ],
                 "avatar_floating_enabled": self.avatar_floating_checkbox.isChecked(),
                 "avatar_contextual_animations": self.avatar_contextual_checkbox.isChecked(),
                 "listen_chime_enabled": self.listen_chime_checkbox.isChecked(),

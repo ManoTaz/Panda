@@ -7,6 +7,7 @@ from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QRadialGradient
 from panda.core.orchestrator import AssistantState as State
 
 MINT = "#70f4b1"
+FOCUS_RED = "#ff5c6c"
 INK = "#10141f"
 COLORS = {
     State.IDLE: MINT, State.LISTENING: "#47e5f6", State.TRANSCRIBING: "#37b8ff",
@@ -53,11 +54,12 @@ def _polygon(points):
     return path
 
 
-def badge(p: QPainter, state: State, t: float):
+def badge(p: QPainter, state: State, t: float, *, focus_mode: bool = False):
     """Paint a status glyph centered on the current origin."""
     p.save()
     p.setPen(_pen(INK, 1.8))
-    p.setBrush(QColor(COLORS[state]))
+    fill = FOCUS_RED if (focus_mode and state in (State.IDLE, State.RESPONDING)) else COLORS[state]
+    p.setBrush(QColor(fill))
     if state == State.AWAITING_CONFIRMATION:
         shield = QPainterPath(QPointF(0, -13))
         shield.lineTo(11, -8)
@@ -151,11 +153,12 @@ def draw_avatar(
     countdown: float | None = None,
     emotion: str = "neutral",
     float_dy: float = 0.0,
+    focus_mode: bool = False,
 ):
     emo = emotion if emotion in VALID_EMOTIONS else "neutral"
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     pulse = (1 + sin(6*t)) / 2
-    ring = QColor(MINT)
+    ring = QColor(FOCUS_RED if focus_mode else MINT)
     if state == State.LISTENING:
         ring = QColor(COLORS[state])
         _dot(p, 42, 44, 39+3*level, 39+3*level, QColor(60, 220, 254, int(40+85*level)))
@@ -239,5 +242,5 @@ def draw_avatar(
     if state == State.LISTENING:
         size = 1 + 0.09*level + 0.025*pulse
         p.scale(size,size)
-    badge(p, state, t)
+    badge(p, state, t, focus_mode=focus_mode)
     p.restore()

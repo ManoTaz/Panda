@@ -58,6 +58,98 @@ _STATE_TOOLTIPS: dict[AssistantState, str] = {
 }
 
 
+def _format_countdown(seconds: int) -> str:
+    total = max(0, int(seconds))
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    if h > 0:
+        return f"{h}:{m:02d}:{s:02d}"
+    return f"{m:02d}:{s:02d}"
+
+
+class _CountdownBadgePopup(QWidget):
+    """Pílula flutuante compacta (click-through) com contagem de Modo Foco e/ou timer."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            None,
+            Qt.WindowType.Tool
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+            | Qt.WindowType.WindowTransparentForInput,
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._focus_seconds: int | None = None
+        self._timer_seconds: int | None = None
+        self._items: list[tuple[str, str]] = []
+
+    def update_values(self, focus_seconds: int | None, timer_seconds: int | None) -> bool:
+        self._focus_seconds = None if focus_seconds is None else max(0, int(focus_seconds))
+        self._timer_seconds = None if timer_seconds is None else max(0, int(timer_seconds))
+        items: list[tuple[str, str]] = []
+        if self._focus_seconds is not None:
+            items.append((f"Foco {_format_countdown(self._focus_seconds)}", "#ff5c6c"))
+        if self._timer_seconds is not None:
+            items.append((_format_countdown(self._timer_seconds), "#70f4b1"))
+        self._items = items
+        if not items:
+            self.hide()
+            return False
+        from PySide6.QtGui import QFont
+
+        font = QFont("Segoe UI", 8, QFont.Weight.DemiBold)
+        self.setFont(font)
+        fm = self.fontMetrics()
+        pill_h = 20
+        gap = 4
+        max_w = max(fm.horizontalAdvance(text) + 22 for text, _ in items)
+        total_h = len(items) * pill_h + (len(items) - 1) * gap
+        self.resize(max_w + 4, total_h + 4)
+        self.update()
+        return True
+
+    def position_near(self, anchor: QWidget) -> None:
+        if not self._items:
+            return
+        area = work_area(anchor)
+        x = anchor.x() + (anchor.width() - self.width()) // 2
+        y = anchor.y() - self.height() - 2
+        if y < area.top():
+            y = anchor.y() + anchor.height() + 2
+        x = max(area.left(), min(x, area.right() - self.width() + 1))
+        y = max(area.top(), min(y, area.bottom() - self.height() + 1))
+        self.move(x, y)
+
+    def paintEvent(self, _event: object) -> None:
+        if not self._items:
+            return
+        from PySide6.QtCore import QRectF
+        from PySide6.QtGui import QBrush, QColor, QFont, QPen
+
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
+            y = 2.0
+            pill_h = 20.0
+            pill_w = float(self.width() - 4)
+            for text, hex_color in self._items:
+                qc = QColor(hex_color)
+                rect = QRectF(2.0, y, pill_w, pill_h)
+                painter.setBrush(QBrush(QColor(12, 17, 17, 232)))
+                painter.setPen(QPen(QColor(qc.red(), qc.green(), qc.blue(), 190), 1.0))
+                painter.drawRoundedRect(rect, pill_h / 2.0, pill_h / 2.0)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(qc)
+                painter.drawEllipse(QRectF(9.0, y + 7.0, 6.0, 6.0))
+                painter.setPen(qc)
+                text_rect = QRectF(17.0, y, pill_w - 22.0, pill_h)
+                painter.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+                y += pill_h + 4.0
+
+
 class FloatingAvatarWidget(QWidget):
     """Avatar flutuante do Panda no canto da tela com suporte a arraste, menu e balões."""
 
@@ -65,6 +157,7 @@ class FloatingAvatarWidget(QWidget):
     conversation_requested = Signal()
     interrupt_requested = Signal()
     emergency_stop_requested = Signal()
+    stop_focus_requested = Signal()
     free_vram_requested = Signal()
     open_panel_requested = Signal()
     silent_toggled = Signal(bool)
@@ -111,16 +204,21 @@ class FloatingAvatarWidget(QWidget):
 
         self.bubble = SpeechBubblePopup()
         self.bubble.confirmation_responded.connect(self.confirmation_responded.emit)
+        self.countdown_badge = _CountdownBadgePopup()
 
         self._menu = QMenu(self)
         self._action_listen = self._menu.addAction("Ouvir Comando")
         self._conversation_active = False
+        self._focus_remaining_minutes: int | None = None
         self._action_conversation = self._menu.addAction("Iniciar conversa")
         self._action_conversation.triggered.connect(self.conversation_requested.emit)
         self._action_interrupt = self._menu.addAction("Interromper fala")
         self._action_interrupt.triggered.connect(self.interrupt_requested.emit)
         self._action_emergency = self._menu.addAction("Parar tarefa (emergência)")
         self._action_emergency.triggered.connect(self.emergency_stop_requested.emit)
+        self._action_stop_focus = self._menu.addAction("Encerrar Modo Foco")
+        self._action_stop_focus.triggered.connect(self.stop_focus_requested.emit)
+        self._action_stop_focus.setVisible(False)
         self._action_wake_word = self._menu.addAction('Escuta Contínua ("Panda")')
         self._action_wake_word.setCheckable(True)
         self._action_open = self._menu.addAction("Abrir Painel Completo")
@@ -424,24 +522,31 @@ class FloatingAvatarWidget(QWidget):
                   max(area.top(), min(self.y(), area.bottom()-self.height()+1)))
         if self.bubble.isVisible():
             self.bubble._position_near(self)
+        if self.countdown_badge.isVisible():
+            self.countdown_badge.position_near(self)
 
     def hideEvent(self, event):
         self._clock.stop()
         self._topmost_timer.stop()
         self.bubble.hide()
+        self.countdown_badge.hide()
         super().hideEvent(event)
 
     def moveEvent(self, event):
         super().moveEvent(event)
         if self.bubble.isVisible():
             self.bubble._position_near(self)
+        if self.countdown_badge.isVisible():
+            self.countdown_badge.position_near(self)
 
     def hide_with_bubble(self) -> None:
         self.bubble.hide()
+        self.countdown_badge.hide()
         self.hide()
 
     def closeEvent(self, event: object) -> None:
         self.bubble.close()
+        self.countdown_badge.close()
         super().closeEvent(event)  # type: ignore[arg-type]
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
@@ -494,6 +599,29 @@ class FloatingAvatarWidget(QWidget):
             return
         super().mouseDoubleClickEvent(event)
 
+    def set_focus_badge(self, remaining_minutes: int | None) -> None:
+        """Ativa borda e bolinha vermelhas no avatar enquanto o Modo Foco estiver ativo."""
+        value = None if remaining_minutes is None else max(0, int(remaining_minutes))
+        if value != self._focus_remaining_minutes:
+            self._focus_remaining_minutes = value
+            self.setToolTip(
+                f"Panda — Modo Foco ({value} min restantes)" if value is not None else "Panda"
+            )
+            if hasattr(self, "_action_stop_focus"):
+                self._action_stop_focus.setVisible(value is not None)
+            self.update()
+
+    def set_countdowns(self, focus_seconds: int | None, timer_seconds: int | None) -> None:
+        """Atualiza a pequena badge flutuante de contagem (Modo Foco e/ou timer)."""
+        has_any = self.countdown_badge.update_values(focus_seconds, timer_seconds)
+        if has_any and self.isVisible():
+            self.countdown_badge.position_near(self)
+            if not self.countdown_badge.isVisible():
+                self.countdown_badge.show()
+            _enforce_topmost(self.countdown_badge)
+        else:
+            self.countdown_badge.hide()
+
     def set_audio_source(self, orchestrator):
         self._audio_source = weakref.ref(orchestrator)
 
@@ -519,6 +647,7 @@ class FloatingAvatarWidget(QWidget):
                 countdown=countdown,
                 emotion=self._emotion,
                 float_dy=float_dy,
+                focus_mode=self._focus_remaining_minutes is not None,
             )
 
 

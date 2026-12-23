@@ -62,7 +62,9 @@ def build_system_prompt(ctx: InterpretationContext) -> str:
         'Para conversa casual, piadas, horário ou comandos do PC, responda normalmente sem chamar lookup_web. '
         'Use search_web apenas quando o usuário pedir para abrir no navegador. '
         'Para citações ou retórica use expects_reply false. '
-        'Uma resposta curta continua o assunto, sem autorizar ações anteriores.'
+        'Uma resposta curta continua o assunto, sem autorizar ações anteriores. '
+        'NUNCA diga que iniciou, criou, cancelou ou encerrou uma ação (timer, alarme, Modo Foco, app) '
+        'se você não emitiu a chamada de ferramenta correspondente neste turno.'
     )
     profile = style(ctx.personality)
     if ctx.limited_catalog is not None:
@@ -112,6 +114,8 @@ def build_system_prompt(ctx: InterpretationContext) -> str:
             lines.append(f"Rotinas: {routines_summary}")
         if ctx.memories:
             lines.append("Memórias do usuário: " + "; ".join(ctx.memories[:12]))
+        if ctx.runtime_status:
+            lines.append("ESTADO REAL ATUAL (prevalece sobre o histórico): " + ctx.runtime_status)
         if ctx.conversation_active:
             lines.append("Continue a conversa sem repetir ações. Consulte de novo para dados atuais.")
         if profile:
@@ -164,6 +168,13 @@ def build_system_prompt(ctx: InterpretationContext) -> str:
         lines.append("MEMÓRIAS SALVAS PELO USUÁRIO (preferências e projetos):")
         for mem in ctx.memories[:12]:
             lines.append(f"- {mem}")
+
+    if ctx.runtime_status:
+        lines.append("")
+        lines.append(
+            "ESTADO REAL ATUAL (fonte confiável — prevalece sobre o histórico anterior):"
+        )
+        lines.append(ctx.runtime_status)
 
     if ctx.conversation_active:
         lines.append(

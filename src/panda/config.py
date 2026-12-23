@@ -84,6 +84,7 @@ OVERRIDABLE_SETTING_KEYS: tuple[str, ...] = (
     "context_window_turns",
     "max_reasoning_steps",
     "confirmation_ttl_seconds",
+    "focus_allowed_apps",
 )
 
 
