@@ -72,5 +72,5 @@ coll = COLLECT(
     strip=False,
     upx=True,
     upx_exclude=[],
-    name='Panda-Fase2Universal' if 'fase2-universal' in __import__('sys').argv else 'Panda',
+    name=__import__('os').environ.get('PANDA_BUILD_NAME') or ('Panda-Fase2Universal' if 'fase2-universal' in __import__('sys').argv else 'Panda'),
 )

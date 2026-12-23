@@ -334,7 +334,7 @@ def test_research_invalid_citations_and_sources(app, monkeypatch):
 
 
 @pytest.mark.parametrize("conversation,typing,retained", [
-    (False, False, False), (True, False, True), (False, True, True),
+    (False, False, True), (True, False, True), (False, True, True),
 ])
 def test_gui_research_end_of_call(app, conversation, typing, retained):
     from panda.core.orchestrator import AssistantState, FollowupCapture, PipelineResult

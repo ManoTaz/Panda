@@ -32,8 +32,12 @@ from panda.vision import (
 from panda.vision import Request as VisionRequest
 from panda import desktop_input, research
 from panda.documents import Draft, save_document
+from panda.memory_commands import parse_memory_command
 from panda.research_memory import ResearchMemory
 from panda.research_references import resolve as resolve_research
+from panda.research_retrieval import is_freshness_request, select_relevant
+from panda.semantic_resolver import needs_semantic_resolution, resolve_semantic
+from panda.working_memory import WorkingMemory, extract_query_metadata
 from panda.audio.base import AudioCaptureBackend, AudioCaptureError
 from panda.audio.capture import QtAudioCapture, SoundDeviceCapture, create_audio_capture
 from panda.audio.chime import play_listen_chime
@@ -381,6 +385,8 @@ class PandaOrchestrator:
         self._recent_reply = None
         self._turn = threading.local()
         self.research_memory = ResearchMemory()
+        self.working_memory = WorkingMemory()
+        self._research_epoch = 0
         self._research_expires = 0.0
         self._private_session = False
         self._last_activity = 0.0
@@ -399,7 +405,9 @@ class PandaOrchestrator:
         return self._dictation_target is not None
 
     def clear_research(self) -> None:
+        self._research_epoch += 1
         self.research_memory.clear()
+        self.working_memory.clear()
         self._research_expires = 0.0
         if self._recent_reply and self._recent_reply[2]:
             self._recent_reply = None
@@ -1230,7 +1238,11 @@ class PandaOrchestrator:
         pending_topic = self._pending_clarification
         routed = voice_request(cleaned) if source == "voice" else cleaned
         search = research.parse_query(routed)
-        if not pending_topic and self.config.followup_context and self.research_memory.items:
+        if not pending_topic and self.config.followup_context and (
+            self.research_memory.items
+            or self.working_memory.peek_clarification() is not None
+            or parse_memory_command(routed) is not None
+        ):
             if not search or not (search.browser or search.links or search.document):
                 contextual = self._research_followup(routed, source, transcript, speak, search)
                 if contextual is not None:
@@ -1716,26 +1728,270 @@ class PandaOrchestrator:
                               confirmation_token=pending.token, confirmation_label="Inserir",
                               sources=args["sources"])
 
-    def _remember_research(self, query, result):
+    def _handle_memory_command(self, cmd, speak, transcript):
+        items = self.research_memory.items
+        if cmd.action == "forget_all":
+            self.clear_research()
+            return self._research_reply(
+                "Pronto, esqueci todas as pesquisas temporárias desta sessão. Documentos salvos no cofre e memórias permanentes continuam intactos.",
+                speak, transcript=transcript,
+            )
+        if cmd.action == "forget_last":
+            removed = self.research_memory.remove_last()
+            if removed is None:
+                return self._research_reply("Não há pesquisas temporárias para esquecer.", speak, transcript=transcript)
+            self.working_memory.forget_research_ids({removed.id})
+            if self._recent_reply and self._recent_reply[2]:
+                self._recent_reply = None
+            return self._research_reply(
+                f"Esqueci a última pesquisa: “{removed.query}”.",
+                speak, transcript=transcript,
+            )
+        if cmd.action == "forget_ambiguous":
+            return self._research_reply(
+                "Qual pesquisa você quer que eu esqueça? Você pode dizer a última, todas, ou o assunto.",
+                speak, transcript=transcript,
+            )
+        if cmd.action == "forget_topic":
+            removed_list = self.research_memory.remove_matching(cmd.target)
+            if not removed_list:
+                return self._research_reply(
+                    f"Não encontrei pesquisas temporárias sobre “{cmd.target}”.",
+                    speak, transcript=transcript,
+                )
+            self.working_memory.forget_research_ids({it.id for it in removed_list})
+            if self._recent_reply and self._recent_reply[2]:
+                self._recent_reply = None
+            label = "pesquisa" if len(removed_list) == 1 else "pesquisas"
+            return self._research_reply(
+                f"Esqueci {len(removed_list)} {label} sobre “{cmd.target}”. Documentos no cofre não foram alterados.",
+                speak, transcript=transcript,
+            )
+        if cmd.action == "list_topics":
+            stats = self.research_memory.stats()
+            if stats["count"] == 0:
+                return self._research_reply("Ainda não fizemos pesquisas temporárias nesta sessão.", speak, transcript=transcript)
+            topics = stats["topics"]
+            if topics:
+                summary = ", ".join(topics[:8])
+                return self._research_reply(
+                    f"Nesta sessão pesquisamos {stats['count']} item(ns) sobre: {summary}.",
+                    speak, transcript=transcript,
+                )
+            recent = "; ".join(it.query for it in items[-5:])
+            return self._research_reply(
+                f"Nesta sessão temos {stats['count']} pesquisa(s): {recent}.",
+                speak, transcript=transcript,
+            )
+        if cmd.action == "list_recent":
+            if not items:
+                return self._research_reply("Ainda não fizemos pesquisas temporárias nesta sessão.", speak, transcript=transcript)
+            lines = [f"- {it.query}" for it in items[-5:]]
+            return self._research_reply(
+                "Últimas pesquisas desta sessão:\n" + "\n".join(lines),
+                speak, transcript=transcript,
+            )
+        if cmd.action == "resume_first":
+            if not items:
+                return self._research_reply("Não há pesquisas anteriores para retomar.", speak, transcript=transcript)
+            first = items[0]
+            self.research_memory.touch((first.id,))
+            self.working_memory.record_turn("retoma a primeira pesquisa", intent="resume_topic", resolved_request=first.query, entities=first.entities, topic=first.topic)
+            return self._research_reply(
+                f"Retomando a primeira pesquisa ({first.query}):\n\n{first.answer}",
+                speak, transcript=transcript, sources=first.sources,
+            )
+        if cmd.action == "resume_topic":
+            if not items:
+                return self._research_reply(
+                    f"Não encontrei nenhuma pesquisa sobre “{cmd.target}” nesta sessão. Quer que eu pesquise agora?",
+                    speak, transcript=transcript,
+                )
+            found = select_relevant(cmd.target, items, working_memory=self.working_memory, max_items=1)
+            if not found:
+                return self._research_reply(
+                    f"Não encontrei nenhuma pesquisa sobre “{cmd.target}” nesta sessão. Quer que eu pesquise agora?",
+                    speak, transcript=transcript,
+                )
+            chosen = found[0]
+            self.research_memory.touch((chosen.id,))
+            self.working_memory.record_turn(f"voltar ao assunto {cmd.target}", intent="resume_topic", resolved_request=chosen.query, entities=chosen.entities, topic=chosen.topic)
+            return self._research_reply(
+                f"Retomando “{chosen.query}”:\n\n{chosen.answer}",
+                speak, transcript=transcript, sources=chosen.sources,
+            )
+        if cmd.action == "show_sources":
+            if cmd.target and items:
+                found = select_relevant(cmd.target, items, working_memory=self.working_memory, max_items=1)
+                if found:
+                    return self._research_reply(
+                        f"Fontes de “{found[0].query}”.",
+                        speak, transcript=transcript, sources=found[0].sources,
+                    )
+            links = self._recent_reply[2] if self._recent_reply and self._recent_reply[2] else (items[-1].sources if items else ())
+            if not links:
+                return self._research_reply("Não há fontes registradas para exibir.", speak, transcript=transcript)
+            return self._research_reply("Fontes consultadas na resposta anterior.", speak, transcript=transcript, sources=links)
+        return None
+
+    def _sync_eviction_hints(self):
+        protected: list[str] = []
+        pending = self.working_memory.peek_clarification()
+        if pending and pending.evidence_ids:
+            protected.extend(pending.evidence_ids)
+        for rec in self.working_memory.entities[-4:]:
+            protected.extend(rec.research_ids)
+        self.research_memory.set_context_hints(
+            active_topic=self.working_memory.topic,
+            protected_ids=protected,
+        )
+
+    def _remember_research(self, query, result, *, expected_epoch=None, topic="", entities=(), resolved_query=""):
+        if expected_epoch is not None and expected_epoch != self._research_epoch:
+            return
         if (self.config.followup_context and not self._cancelled() and result.sources
                 and result.answer and not research.sensitive(query)
                 and not result.answer.startswith("Encontrei resultados, mas não consegui gerar")):
-            self.research_memory.add(query, result.answer, result.sources)
+            self._sync_eviction_hints()
+            _, inferred_entity, _ = extract_query_metadata(query)
+            eff_entities = tuple(entities) or ((inferred_entity,) if inferred_entity else ())
+            eff_topic = topic or self.working_memory.topic
+            research_id = self.research_memory.add(
+                query,
+                result.answer,
+                result.sources,
+                resolved_query=resolved_query,
+                topic=eff_topic,
+                entities=eff_entities,
+            )
+            if research_id:
+                self.working_memory.prune_research_ids(set(self.research_memory.ids))
+                self.working_memory.record_research(query, research_id, topic=eff_topic, entities=eff_entities)
 
-    def _research_followup(self, request, source, transcript, speak, search):
-        """Use bounded evidence only on a local path with no action tools."""
+    def _answer_from_evidence(self, question_text, selected_items, speak, transcript, *, intent="answer"):
         from panda.pages import references_valid
         from panda.vision_model import analyze
 
+        if not isinstance(self.interpreter, OllamaInterpreter) or not self.interpreter.is_local():
+            return self._research_reply("Selecione um modelo local para consultar pesquisas anteriores.",
+                                        speak, transcript=transcript)
+        complex_compare = intent == "compare" and len(selected_items) >= 2
+        evidence, links = self.research_memory.evidence(
+            selected_items,
+            complex_compare=complex_compare,
+            max_ctx_tokens=self.interpreter.num_ctx,
+        )
+        if not evidence:
+            return self._research_reply("Os resultados anteriores não bastam. Qual assunto devo pesquisar?",
+                                        speak, transcript=transcript)
+        if self._cancelled():
+            return self._stopped()
+        self._set_state(AssistantState.INTERPRETING)
+        try:
+            instruction = (
+                "Responda sobre os resultados anteriores. Preserve valores, "
+                "moedas e datas. Cite as fontes com os números fornecidos entre colchetes. "
+                "Se os dados forem parciais ou de uma pesquisa anterior, informe isso com clareza. "
+                "Não invente dados nem URLs."
+            )
+            if complex_compare:
+                instruction = (
+                    "Compare de forma objetiva os resultados anteriores considerando todos os itens "
+                    "fornecidos. Quando houver valores numéricos (preços, mensalidades, memória, potência), "
+                    "compare diretamente os números e calcule a diferença quando fizer sentido, "
+                    "preservando moedas, unidades e períodos (ex.: /mês). Cite as fontes com os números "
+                    "fornecidos entre colchetes. Se algum item específico estiver sem preço ou sem o dado "
+                    "pedido, diga exatamente qual item está faltando em vez de dar uma recusa genérica. "
+                    "Não invente dados nem URLs."
+                )
+            question = question_text + "\n" + instruction
+            text = analyze(self.interpreter, question, [], evidence, research=True,
+                           profile=load_personality(self.config.data_dir))
+        except RuntimeError as exc:
+            return self._research_reply(str(exc), speak, transcript=transcript, status="execution_error")
+        if not references_valid(text, len(links)):
+            return self._research_reply("Os resultados anteriores não bastam. Qual assunto devo pesquisar?",
+                                        speak, transcript=transcript)
+        if complex_compare:
+            ids = [item.id for item in selected_items if item.id]
+            for idx in range(len(ids) - 1):
+                self.working_memory.add_relation(ids[idx], ids[idx + 1], "compared_with")
+                self.research_memory.mark_related(ids[idx], ids[idx + 1])
+        return self._research_reply(text, speak, transcript=transcript, sources=links)
+
+    def _apply_semantic_resolution(self, res, request, source, transcript, speak, search):
+        self.working_memory.record_turn(
+            request,
+            intent=res.intent,
+            resolved_request=res.resolved_request or request,
+            entities=res.entities,
+            aliases=res.aliases or None,
+            topic=res.topic,
+            objective=res.objective,
+            attributes=res.attributes,
+        )
+        if res.intent in {"independent", "none"}:
+            return None
+        if res.intent == "clarify":
+            question = res.clarification_question or "A qual pesquisa ou item você se refere?"
+            self.working_memory.set_clarification(
+                question,
+                original_request=res.resolved_request or request,
+                objective=res.objective or self.working_memory.objective,
+                intent="search" if res.requires_new_research else "answer",
+                options=res.clarification_options,
+                entities=res.entities,
+                evidence_ids=res.evidence_ids,
+            )
+            return self._research_reply(question, speak, transcript=transcript)
+        if res.intent == "search" or res.requires_new_research:
+            target_query = (res.resolved_request or request).strip()
+            if not target_query:
+                return None
+            return self._research(
+                research.SearchRequest(target_query, False, deep=bool(search and search.deep)),
+                source, transcript, speak,
+            )
+        selected = self.research_memory.get_by_ids(res.evidence_ids)
+        if not selected:
+            known = [rec.name for rec in self.working_memory.entities if rec.research_ids][:4]
+            question = (
+                f"Sobre qual destas pesquisas você está perguntando: {', '.join(known)}?"
+                if known else "A qual pesquisa anterior você se refere?"
+            )
+            self.working_memory.set_clarification(
+                question,
+                original_request=request,
+                objective=self.working_memory.objective,
+                intent=res.intent,
+                options=known,
+                entities=res.entities,
+            )
+            return self._research_reply(question, speak, transcript=transcript)
+        return self._answer_from_evidence(
+            res.resolved_request or request,
+            selected,
+            speak,
+            transcript,
+            intent=res.intent,
+        )
+
+    def _research_followup(self, request, source, transcript, speak, search):
+        """Hybrid Layer 1 (local regex) + Layer 2 (semantic Ollama) with no action tools."""
+        # Natural temporary memory management commands work even when memory is empty.
+        mem_cmd = parse_memory_command(request)
+        if mem_cmd is not None:
+            return self._handle_memory_command(mem_cmd, speak, transcript)
+
+        # Explicit freshness requests always bypass cached research reuse.
+        if is_freshness_request(request):
+            return None
+
         items = self.research_memory.items
-        if not items:
+        pending_semantic = self.working_memory.peek_clarification()
+        if not items and pending_semantic is None:
             return None
         mode = re.sub(r"^(?:(?:ei|ok) )?panda ", "", normalize_phrase(request))
-        if mode in {"quais foram as fontes", "quais sao as fontes", "mostra as fontes",
-                    "mostre as fontes", "quais as fontes", "e as fontes"}:
-            links = self._recent_reply[2] if self._recent_reply and self._recent_reply[2] else items[-1].sources
-            return self._research_reply("Fontes consultadas na resposta anterior.", speak,
-                                        transcript=transcript, sources=links)
         if re.fullmatch(
             r"(?:panda )?(?:salva|salve|guarde|guarda|anote|anota) "
             r"(?:(?:a|essa|esta|o|esse|este) )?(?:comparacao|pesquisa|resumo|resultado|isso)"
@@ -1752,33 +2008,83 @@ class PandaOrchestrator:
             saved.transcript = transcript
             return saved
 
-        ref = resolve_research(request, [item.query for item in items])
-        if ref is None:
+        # Semantic clarification reply (never authorizes sensitive ConfirmationGate actions).
+        if pending_semantic is not None:
+            if mode in {"cancelar", "cancela", "deixa pra la", "esquece"}:
+                self.working_memory.pop_clarification()
+                return self._research_reply("Certo, cancelei a pergunta pendente.", speak, transcript=transcript, status="cancelled")
+            if isinstance(self.interpreter, OllamaInterpreter) and self.interpreter.is_local():
+                sem = resolve_semantic(
+                    self.interpreter, request, self.working_memory, items,
+                    cancelled=self._cancelled,
+                )
+                if self._cancelled():
+                    return self._stopped()
+                self.working_memory.pop_clarification()
+                if sem is not None:
+                    return self._apply_semantic_resolution(sem, request, source, transcript, speak, search)
+            else:
+                self.working_memory.pop_clarification()
+                if mode in {"nao", "não"}:
+                    return self._research_reply("Tudo bem, podemos seguir para outro assunto.", speak, transcript=transcript)
+
+        if not items:
             return None
-        if ref.kind == "clarify":
+
+        # Layer 1: fast deterministic resolution.
+        ref = resolve_research(request, [item.query for item in items])
+        # Avoid blindly comparing only the last 2 items when >2 researches are stored
+        # and the user asked an open comparison/opinion question without naming positions.
+        ambiguous_pair = (
+            ref is not None
+            and ref.kind == "answer"
+            and len(ref.indices) == 2
+            and len(items) > 2
+            and not re.search(r"\b(?:ultim[oa]s?|primeir[oa]|segund[oa]|terceir[oa]|penultim[oa])\b", mode)
+        )
+        if ambiguous_pair and isinstance(self.interpreter, OllamaInterpreter) and self.interpreter.is_local():
+            sem = resolve_semantic(
+                self.interpreter, request, self.working_memory, items,
+                cancelled=self._cancelled,
+            )
+            if self._cancelled():
+                return self._stopped()
+            if sem is not None:
+                return self._apply_semantic_resolution(sem, request, source, transcript, speak, search)
+        if ref is not None and ref.kind != "clarify":
+            if ref.kind == "search":
+                self.working_memory.record_turn(request, intent="search", resolved_request=ref.query)
+                return self._research(research.SearchRequest(ref.query, False, deep=bool(search and search.deep)),
+                                      source, transcript, speak)
+            selected = [items[i] for i in ref.indices]
+            self.working_memory.record_turn(request, intent="answer", resolved_request=ref.query)
+            return self._answer_from_evidence(ref.query, selected, speak, transcript,
+                                              intent="compare" if len(selected) >= 2 else "answer")
+
+        # Layer 2: semantic resolution when Layer 1 returned None or clarify.
+        should_semantic = (ref is not None and ref.kind == "clarify") or needs_semantic_resolution(
+            request, self.working_memory
+        )
+        if should_semantic and isinstance(self.interpreter, OllamaInterpreter) and self.interpreter.is_local():
+            sem = resolve_semantic(
+                self.interpreter, request, self.working_memory, items,
+                cancelled=self._cancelled,
+            )
+            if self._cancelled():
+                return self._stopped()
+            if sem is not None:
+                return self._apply_semantic_resolution(sem, request, source, transcript, speak, search)
+
+        if ref is not None and ref.kind == "clarify":
+            self.working_memory.set_clarification(
+                ref.query,
+                original_request=request,
+                objective=self.working_memory.objective,
+                intent="search",
+                options=[rec.name for rec in self.working_memory.entities][:4],
+            )
             return self._research_reply(ref.query, speak, transcript=transcript)
-        if ref.kind == "search":
-            return self._research(research.SearchRequest(ref.query, False, deep=bool(search and search.deep)),
-                                  source, transcript, speak)
-        if not isinstance(self.interpreter, OllamaInterpreter) or not self.interpreter.is_local():
-            return self._research_reply("Selecione um modelo local para consultar pesquisas anteriores.",
-                                        speak, transcript=transcript)
-        evidence, links = self.research_memory.evidence(items[i] for i in ref.indices)
-        if self._cancelled():
-            return self._stopped()
-        self._set_state(AssistantState.INTERPRETING)
-        try:
-            question = (ref.query + "\nResponda sobre os resultados anteriores. Preserve valores, "
-                        "moedas e datas. Cite as fontes com os números fornecidos entre colchetes. "
-                        "Se os dados forem parciais, explique o que falta. Não invente dados nem URLs.")
-            text = analyze(self.interpreter, question, [], evidence, research=True,
-                           profile=load_personality(self.config.data_dir))
-        except RuntimeError as exc:
-            return self._research_reply(str(exc), speak, transcript=transcript, status="execution_error")
-        if not references_valid(text, len(links)):
-            return self._research_reply("Os resultados anteriores não bastam. Qual assunto devo pesquisar?",
-                                        speak, transcript=transcript)
-        return self._research_reply(text, speak, transcript=transcript, sources=links)
+        return None
 
     def _research_reply(self, message, speak, *, transcript=None, sources=(), status="reply"):
         if self._cancelled():
@@ -1826,6 +2132,7 @@ class PandaOrchestrator:
             return self._research_reply("Reformule a busca com termos curtos e sem dados pessoais.",
                                         speak, transcript=transcript)
         self._set_state(AssistantState.RESEARCH)
+        research_epoch = self._research_epoch
         try:
             result = research.search(query, self.settings_repo.get("searxng_url", research.DEFAULT_URL),
                                      self.interpreter, self._cancelled, deep=search.deep, links=search.links,
@@ -1837,7 +2144,7 @@ class PandaOrchestrator:
             return self._research_prompt(research.BROWSER_ACTION, {"query": query, "url": url,
                                                                   "document": search.document},
                                          prompt, source, transcript, speak)
-        self._remember_research(query, result)
+        self._remember_research(query, result, expected_epoch=research_epoch)
         if result.draft and search.document:
             if offer_save:
                 if self._cancelled():

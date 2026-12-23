@@ -2,11 +2,11 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
-from panda.research_memory import ResearchMemory
+from panda.research_memory import DEFAULT_LIMITS, ResearchMemory, ResearchMemoryLimits
 
 
 def test_bounded_chronological_snapshots_and_clear():
-    memory = ResearchMemory()
+    memory = ResearchMemory(ResearchMemoryLimits(max_items=5, max_answer_chars=1500))
     for n in range(7):
         memory.add(f"Busca {n}", "texto" * 400, [])
     assert [item.query for item in memory.items] == [f"Busca {n}" for n in range(2, 7)]
@@ -16,6 +16,15 @@ def test_bounded_chronological_snapshots_and_clear():
     memory.clear()
     assert memory.items == ()
     assert memory.evidence(memory.items) == ("", [])
+
+
+def test_default_stage2_limits_hold_100_items_and_3000_chars():
+    assert DEFAULT_LIMITS.max_items == 100
+    assert DEFAULT_LIMITS.max_content_bytes == 5 * 1024 * 1024
+    assert DEFAULT_LIMITS.max_answer_chars == 3000
+    assert DEFAULT_LIMITS.max_sources_per_item == 5
+    assert DEFAULT_LIMITS.max_retrieved_items == 5
+    assert DEFAULT_LIMITS.evidence_token_budget == 2048
 
 
 def test_source_numbers_are_local_to_evidence_selection():
@@ -43,10 +52,10 @@ def test_budget_balanced_across_utf8_queries_and_results():
     for n in range(5):
         links = [(f"Item {j}", f"https://example.org/{n}/{j}") for j in range(5)]
         memory.add(f"Busca {n}" + "Á" * 350, f"Preço {n} [5] " + "🦊" * 2000, links)
-    text, links = memory.evidence(memory.items)
-    assert len(text.encode()) <= 2048
+    text, links = memory.evidence(memory.items, token_budget=640)
+    assert len(text.encode("utf-8")) <= int(640 * DEFAULT_LIMITS.chars_per_token)
     assert len(links) == 25
-    assert "�" not in text
+    assert "\ufffd" not in text
     for n in range(5):
         assert f"Busca {n}" in text and f"Preço {n} [{(n+1)*5}]" in text
 
@@ -73,5 +82,5 @@ def test_empty_or_missing_answers_never_displace_valid_items():
 @pytest.mark.parametrize("tail", ["R$ 2.590,89", "[1, 2, 3]"])
 def test_never_pass_a_partial_price_or_citation_to_the_model(tail):
     memory = ResearchMemory()
-    memory.add("Produto", "a" * 1492 + " " + tail, [])
+    memory.add("Produto", "a" * 2992 + " " + tail, [])
     assert memory.items[0].answer.endswith("a…")
